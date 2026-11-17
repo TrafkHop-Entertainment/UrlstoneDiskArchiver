@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Archive&Restore (part of UrlstoneDiskArchiver)
 #
-# 1. Archive: copy a disc to disk. The type is detected automatically: DVD-Video (dvdbackup),
-#    Blu-ray (bluraybackup or an encrypted image), audio CD (cdrdao/cdparanoia), data discs (image).
-#    Damaged discs can be imaged with ddrescue first. Every archive command runs through
-#    DiskFix.sh (next to this script), which does the key handshake for protected DVDs.
+# 1. Archive: copy a disc to disk. The type is detected automatically: DVD-Video, Blu-ray,
+#    audio CD and data discs. Damaged discs can be rescued into an image first. Every archive
+#    command runs through DiskFix.sh (next to this script), which does the key handshake for
+#    protected DVDs.
 # 2. Restore: field matching / deinterlacing, rainbow and dot crawl removal, grain and noise
 #    removal, dropout removal and classic upscaling. Audio is analysed per track.
-#    Both parts can show preview frames before the real work starts.
+#    While a title is encoded the screen shows a progress bar and, every few seconds, the
+#    original next to the restored picture. Everything the helper programs print goes into a
+#    log file, never onto the screen.
 #
 # Fully interactive. Temporary files are removed on exit.
 # Only user settings are kept in the data folder. The private Python environment
@@ -25,13 +27,11 @@
 ScriptDir=""
 DiskFixLoaded=false
 ArchiveTarget=""
-ResumeImage=0
 FailedTitles=()
 DataDir=""
 ConfigFile=""
 VenvDir=""
 PyBin="python3"
-VspipeBin="vspipe"
 HelperFile=""
 TempRoot=""
 WorkDir=""
@@ -62,8 +62,22 @@ ModelFiles=()
 AudioAiEnv=""
 SudoCmd=()
 HaveDvdvideo=false
-TestClip=false
 DiscDevice=""
+BgPid=""
+StepLog=""
+StepSizePath=""
+ArchiveLog=""
+RestoreLog=""
+RestoreSummary=()
+WatchTotal=0
+WatchLabel="Working"
+ProgPct=0; ProgFps=0; ProgSpeed=0; ProgEta=0; ProgSec=0
+LiveOn=false; LiveDir=""; LiveSrc=""; LiveProg=""; LiveTotal=0; LiveW=560; LiveH=420; LiveStep=2
+MenuHelp=()
+DiscShown=""
+EncodeNote=""
+ChafaAsked=false
+
 DiscName=""
 ProbeKey=""
 
@@ -75,7 +89,6 @@ Sharpen="off"
 Denoise="normal"
 Spots="on"
 Rainbow="off"
-AudioEnhance="off"
 KeepBorders=false
 Deint="auto"
 DoubleRate=false
@@ -89,11 +102,10 @@ Overwrite=false
 DenoiseValue=0
 ChromaPercent=70
 SpotsValue=400
-RumbleHz=25
+RumbleHz=0
 NoiseMedium=8
 NoiseStrong=14
-TestSeconds=25
-TestStartPercent=30
+LiveInterval=10
 PreviewInterval=60
 PreviewMax=12
 ColorTags="auto"
@@ -107,16 +119,16 @@ AiProvider="auto"
 AiTile=256
 AiInterpolate=0
 AiAudio="off"
-SettingNames=(AudioEnhance AiTools AiModel AiProvider AiTile AiInterpolate AiAudio Upscale Height Resizer Sharpen Denoise Spots Rainbow KeepBorders Deint DoubleRate
+SettingNames=(AiTools AiModel AiProvider AiTile AiInterpolate AiAudio Upscale Height Resizer Sharpen Denoise Spots Rainbow KeepBorders Deint DoubleRate
               AudioMode Codec Crf Preset KeepTemp Overwrite DenoiseValue ChromaPercent SpotsValue
-              RumbleHz NoiseMedium NoiseStrong TestSeconds
-              TestStartPercent PreviewInterval PreviewMax ColorTags Container RescueRetries StallMinutes)
+              RumbleHz NoiseMedium NoiseStrong LiveInterval
+              PreviewInterval PreviewMax ColorTags Container RescueRetries StallMinutes)
 
 # Values reported by the probe step for the current title
-SrcWidth=0; SrcHeight=0; Duration=0; Fps=25; SarSrc=1; DarSrc=1
+SrcWidth=0; SrcHeight=0; Duration=0; Fps=25; SarSrc=1
 FieldMode="progressive"; Tff=true
 CropLeft=0; CropRight=0; CropTop=0; CropBottom=0
-Dar=1; OutWidth=0; OutHeight=0; VideoOffset=0; AudioCount=0; SubCount=0
+Dar=1; OutWidth=0; OutHeight=0; VideoOffset=0; AudioCount=0
 
 PyPackages=(vapoursynth vapoursynth-bestsource vapoursynth-lsmas vapoursynth-tivtc vapoursynth-mvtools
             "vapoursynth-mvutensils==9" vapoursynth-znedi3 vapoursynth-eedi3 vapoursynth-zsmooth
@@ -125,6 +137,10 @@ PyPackages=(vapoursynth vapoursynth-bestsource vapoursynth-lsmas vapoursynth-tiv
 
 Bold=$'\e[1m'; Dim=$'\e[2m'; Reverse=$'\e[7m'; Reset=$'\e[0m'
 Red=$'\e[31m'; Green=$'\e[32m'; Yellow=$'\e[33m'
+case ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} in
+    *[Uu][Tt][Ff]*) BarFull="█"; BarEmpty="░"; OkMark="✓"; BadMark="✗"; Spin=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;;
+    *)              BarFull="#"; BarEmpty="-"; OkMark="+"; BadMark="x"; Spin=('|' '/' '-' '\\') ;;
+esac
 
 set -o pipefail
 
@@ -135,6 +151,56 @@ set -o pipefail
 Info() { printf '%s[*]%s %s\n' "$Green" "$Reset" "$*"; }
 Warn() { printf '%s[!]%s %s\n' "$Yellow" "$Reset" "$*"; }
 Fail() { printf '%s[x]%s %s\n' "$Red" "$Reset" "$*"; }
+Good() { printf '%s %s%s%s %s\n' " " "$Green" "$OkMark" "$Reset" "$*"; }
+Bad()  { printf '%s %s%s%s %s\n' " " "$Red" "$BadMark" "$Reset" "$*"; }
+
+# While a job runs, typed keys must neither show up on the screen nor reach the next menu
+TtyQuiet() { stty -echo 2>/dev/null; printf '\e[?25l'; }
+TtyBack()  { local K; stty echo 2>/dev/null; printf '\e[?25h'; while read -rsn1 -t 0.01 K; do :; done; }
+
+TermCols() { tput cols 2>/dev/null || echo 80; }
+TermRows() { tput lines 2>/dev/null || echo 24; }
+
+# Bar <percent> <width>  -> a progress bar made of BarFull / BarEmpty
+Bar() {
+    local Pct=$1 Width=$2 Fill I Out=""
+    (( Pct < 0 )) && Pct=0
+    (( Pct > 100 )) && Pct=100
+    Fill=$(( Pct * Width / 100 ))
+    for (( I = 0; I < Width; I++ )); do
+        if (( I < Fill )); then Out+="$BarFull"; else Out+="$BarEmpty"; fi
+    done
+    printf '%s' "$Out"
+}
+
+# FmtTime <seconds>  -> M:SS or H:MM:SS
+FmtTime() {
+    local S=${1%.*}
+    S=${S:-0}
+    (( S < 0 )) && S=0
+    if (( S >= 3600 )); then
+        printf '%d:%02d:%02d' $(( S / 3600 )) $(( S % 3600 / 60 )) $(( S % 60 ))
+    else
+        printf '%d:%02d' $(( S / 60 )) $(( S % 60 ))
+    fi
+}
+
+# FmtSize <bytes>  -> 1.4 GB / 350 MB
+FmtSize() {
+    awk -v B="${1:-0}" 'BEGIN {
+        if (B >= 1073741824) printf "%.1f GB", B / 1073741824
+        else if (B >= 1048576) printf "%.0f MB", B / 1048576
+        else printf "%.0f KB", B / 1024 }'
+}
+
+# Short one-line reason for the last problem noted in a log (for failure messages)
+LastError() {
+    local Reason Tail
+    Tail=$(tail -n 60 "$1" 2>/dev/null)
+    Reason=$(grep -E '^[A-Za-z.]*(Error|Exception):' <<< "$Tail" | tail -n 1)
+    [[ -n $Reason ]] || Reason=$(grep -iE 'error|failed|missing|not found|cannot|could not' <<< "$Tail" | grep -v '^Encoding of title' | tail -n 1)
+    printf "%s" "${Reason:0:80}"
+}
 
 Pause() {
     printf '\n%sPress any key to continue...%s' "$Dim" "$Reset"
@@ -157,30 +223,23 @@ Defer() { CleanupStack+=("$*"); }
 Cleanup() {
     local I
     trap - EXIT INT TERM
-    printf '\e[?25h\n'
-    Info "Cleaning up..."
+    stty echo 2>/dev/null
+    printf '\e[?25h'
+    if [[ -n $BgPid ]]; then
+        KillTree "$BgPid"
+        sleep 0.3
+        kill -KILL "$BgPid" 2>/dev/null
+    fi
     for (( I = ${#CleanupStack[@]} - 1; I >= 0; I-- )); do
         eval "${CleanupStack[$I]}" >/dev/null 2>&1
     done
-    Info "Done."
+    printf '\n'
 }
 
 Header() {
     printf '\e[H\e[2J'
     printf '%s Archive&Restore %s| archive and restore DVDs%s\n' "$Bold" "$Dim" "$Reset"
     printf '%s----------------------------------------------%s\n\n' "$Dim" "$Reset"
-}
-
-# Open a folder in the file manager (as the normal user), or just print the path
-OpenFolder() {
-    local User=${SUDO_USER:-}
-    if ! HasCmd xdg-open; then Info "Folder: $1"; return; fi
-    if [[ $EUID -eq 0 && -n $User ]]; then
-        sudo -u "$User" nohup xdg-open "$1" >/dev/null 2>&1 &
-    else
-        nohup xdg-open "$1" >/dev/null 2>&1 &
-    fi
-    Info "Opened: $1"
 }
 
 # ------------------------------------------------------------
@@ -215,15 +274,14 @@ SetConfig() {
 
 SetDefaultSettings() {
     Upscale=true; Height=1080; Resizer="spline36"; Sharpen="off"; Denoise="normal"; Spots="on"
-    Rainbow="off"; AudioEnhance="off"; KeepBorders=false; Deint="auto"; DoubleRate=false; AudioMode="copy"; Codec="x265"
-    Crf=18; Preset="slow"; KeepTemp=false; Overwrite=false
+    Rainbow="off"; KeepBorders=false; Deint="auto"; DoubleRate=false; AudioMode="copy"; Codec="x265"
+    Crf=18; Preset="slow"; KeepTemp=false; Overwrite=false; LiveInterval=10
     AiTools=false; AiModel=""; AiProvider="auto"; AiTile=256; AiInterpolate=0; AiAudio="off"
     SetDefaultAdvanced
 }
 
 SetDefaultAdvanced() {
     DenoiseValue=0; ChromaPercent=70; SpotsValue=400; RumbleHz=0; NoiseMedium=8; NoiseStrong=14
-    TestSeconds=25; TestStartPercent=30
     PreviewInterval=60; PreviewMax=12; ColorTags="auto"; Container="mkv"; RescueRetries=3; StallMinutes=3
 }
 
@@ -253,7 +311,7 @@ SettingsSummary() {
     printf '  Black borders: %s\n' "$Border"
     case $AudioMode in
         copy) printf '  Audio        : original, unchanged\n' ;;
-        *)    printf '  Audio        : processing on (%s), enhancement: %s\n' "$AudioMode" "$AudioEnhance" ;;
+        *)    printf '  Audio        : processing on (%s)\n' "$AudioMode" ;;
     esac
     printf '  Video        : %s, CRF %s, preset %s, container %s\n' "$Codec" "$Crf" "$Preset" "$Container"
     if [[ $AiTools == true ]]; then
@@ -292,10 +350,13 @@ ReadKey() {
 
 # Menu <title> <items...>  -> sets MenuChoice, returns 1 on back/quit
 # MenuStart (set by the caller) preselects an item.
+# Menu <title> <items...>  -> sets MenuChoice, returns 1 on back/quit
+# MenuStart (set by the caller) preselects an item.
+# MenuHelp (set by the caller, one text per item) shows an explanation of the selected item.
 Menu() {
     local Title=$1; shift
-    local Items=("$@") Count=$# Selected=$MenuStart I Redraw=1 NewTitle
-    MenuStart=0
+    local Items=("$@") Count=$# Selected=$MenuStart I Redraw=1 NewTitle Help=("${MenuHelp[@]}") Wrapped
+    MenuStart=0; MenuHelp=()
     (( Selected >= Count )) && Selected=0
     printf '\e[?25l'
     while true; do
@@ -310,6 +371,10 @@ Menu() {
                     printf '    %s\n' "${Items[$I]}"
                 fi
             done
+            if [[ -n ${Help[$Selected]:-} ]]; then
+                Wrapped=$(printf '%b' "${Help[$Selected]}" | fold -s -w $(( $(TermCols) - 6 )) | sed 's/^/    /')
+                printf '\n%s%s%s\n' "$Dim" "$Wrapped" "$Reset"
+            fi
             printf '\n%s  Up/Down: move   Enter: select   q: back%s\n' "$Dim" "$Reset"
             Redraw=0
         fi
@@ -364,14 +429,20 @@ Checklist() {
 }
 
 # PickOption <VarName> <title> <"value|label"...>  -> sets the variable, preselects its current value
+# PickOption <VarName> <title> <"value|label[|explanation]"...>
+# Sets the variable, preselects its current value. The explanation is shown under the list
+# while its entry is selected.
 PickOption() {
     local Var=$1 Title=$2; shift 2
-    local Options=("$@") Labels=() I
+    local Options=("$@") Labels=() Helps=() I Rest
     MenuStart=0
     for I in "${!Options[@]}"; do
-        Labels+=("${Options[$I]#*|}")
+        Rest=${Options[$I]#*|}
+        Labels+=("${Rest%%|*}")
+        if [[ $Rest == *'|'* ]]; then Helps+=("${Rest#*|}"); else Helps+=(""); fi
         [[ ${Options[$I]%%|*} == "${!Var}" ]] && MenuStart=$I
     done
+    MenuHelp=("${Helps[@]}")
     Menu "$Title" "${Labels[@]}" || return 1
     printf -v "$Var" '%s' "${Options[$MenuChoice]%%|*}"
 }
@@ -404,54 +475,76 @@ AskYesNo() {
 
 CustomizeSettings() {
     local Default=16
-    PickOption Upscale "Upscale the video?" "true|Yes" "false|No (restore only, keep the original size)" || return 1
+    PickOption Upscale "Upscale the video?" \
+        "true|Yes|DVDs are only 720x576 pixels. Enlarging them here, with a good method, gives a clean picture on a modern screen instead of leaving the job to your TV or player.\nIt does not add real detail; it enlarges the picture smoothly. The next questions decide how." \
+        "false|No - keep the original size|Fastest and smallest files. Only the cleaning steps are applied; the picture stays 720x576 and your player enlarges it." || return 1
     if [[ $Upscale == true ]]; then
-        PickOption Height "Target height. The width follows the detected aspect ratio." \
-            "720|720p" "1080|1080p (recommended)" "1440|1440p" "2160|2160p (4K)" || return 1
-        PickOption Resizer "Scaling method (classic kernels, no AI)" \
-            "spline36|Spline36 - clean, little ringing (recommended)" \
-            "lanczos|Lanczos3 - a bit sharper, slight ringing possible" \
-            "spline64|Spline64 - sharper than Spline36" \
-            "bicubic|Bicubic - soft" \
-            "nearest|Nearest neighbor - hard square pixels (usually looks bad on video)" || return 1
-        PickOption Sharpen "Sharpen after scaling" "off|Off" "0.3|Light" "0.6|Medium" || return 1
+        PickOption Height "Target height (the width follows the real picture shape, 4:3 stays 4:3)" \
+            "720|720p|Smallest files and fastest. Fine for small screens." \
+            "1080|1080p - Full HD (recommended)|Good balance of sharpness, file size and speed." \
+            "1440|1440p|More pixels than Full HD. Larger files and slower; a DVD hardly shows any more detail." \
+            "2160|2160p - 4K|Very large files and very slow. Only useful if your 4K screen scales DVDs badly." || return 1
+        PickOption Resizer "Scaling method: how the new pixels are calculated (none of them invents detail)" \
+            "spline36|Spline36 - clean (recommended)|Each new pixel is a smooth blend of the 6x6 nearest old pixels. Edges stay clean and natural, with almost no halos. The best all-round choice for DVD." \
+            "lanczos|Lanczos - a bit sharper|Blends the 6x6 nearest pixels with a sharper curve. Edges look crisper, but a thin light or dark halo (ringing) can appear beside strong edges such as outlines and text." \
+            "spline64|Spline64 - sharper still|Like Spline36, but blends 8x8 pixels. Slightly crisper and slightly more ringing. The difference is small." \
+            "bicubic|Bicubic - soft|Blends only the 4x4 nearest pixels. Smooth and free of halos, but the picture looks a little soft." \
+            "nearest|Nearest neighbor - blocky|No blending: every old pixel simply becomes a bigger square. Edges turn into hard stairs and the picture looks like pixel art. Only sensible for old game footage, not for video." || return 1
+        PickOption Sharpen "Sharpen after scaling" \
+            "off|Off|Keep the scaled picture as it is." \
+            "0.3|Light|Adds a little contrast along edges so the enlarged picture looks crisper." \
+            "0.6|Medium|Clearly crisper edges. Too much sharpening causes halos and makes noise visible again." || return 1
     else
         Sharpen="off"
     fi
-    PickOption Denoise "Remove grain and MPEG-2 noise (grey luma noise and colored chroma noise)" \
-        "off|Off" "light|Light" "normal|Normal (recommended)" "strong|Strong (can soften detail)" || return 1
-    PickOption Spots "Remove dropouts and short streaks (temporal median)" \
-        "on|On (recommended)" "off|Off" || return 1
-    PickOption Rainbow "Rainbowing (cross color, analog color artifacts)" \
-        "off|Off (recommended unless you see them)" \
-        "decross|Remove rainbows (DeCross, works for PAL and NTSC)" || return 1
-    PickOption Deint "Fields and interlacing" \
-        "auto|Detect automatically (recommended)" \
-        "off|Do nothing (material is progressive)" \
-        "match|Re-match fields (shifted or mixed material)" \
-        "bob|Deinterlace true interlacing with QTGMC" || return 1
+    PickOption Denoise "Noise and grain removal" \
+        "off|Off|Keep the noise as it is on the disc." \
+        "light|Light|Barely changes the picture. Removes only the most visible speckles." \
+        "normal|Normal (recommended)|Each frame is compared with the frames before and after it: what flickers randomly is averaged away, what moves is kept. Clearly less speckle and fuzz around edges; detail stays." \
+        "strong|Strong|For very noisy or poor sources. Faces and textures can start to look smooth and waxy." || return 1
+    PickOption Spots "Dropouts and short streaks" \
+        "on|On (recommended)|Removes short white or black flecks and thin streaks (tape or disc damage). A speck that shows up in only one frame is replaced by the picture from the neighbouring frames." \
+        "off|Off|Leave them." || return 1
+    PickOption Rainbow "Rainbow artifacts (colored shimmer on fine patterns)" \
+        "off|Off (recommended)|Turn it on only if you see colored shimmer on stripes, shirts or text. Otherwise it only costs time." \
+        "decross|Remove rainbows|Separates the false colors that analog video creates on fine patterns and removes them. Works for PAL and NTSC." || return 1
+    PickOption Deint "Fields and interlacing. A DVD stores video as two half-pictures (fields); paired wrongly they show comb lines on movement." \
+        "auto|Detect automatically (recommended)|Measures several scenes of every title and picks the right one of the options below. Works for nearly all discs." \
+        "off|Do nothing|Use only if the picture is already clean." \
+        "match|Re-pair the fields|For film and animation that was stored as interlaced video (common for anime). Both halves belong to the same moment but are shifted; putting them back together restores the full sharpness without losing any frame." \
+        "bob|Deinterlace|For video shot as interlaced (TV shows, concerts, sports): every field becomes its own frame and the missing lines are rebuilt by estimating the motion (QTGMC). Very slow, but the best quality." || return 1
     DoubleRate=false
     if [[ $Deint == auto || $Deint == bob ]]; then
-        PickOption DoubleRate "If true interlacing is found: keep all 50 motion phases per second (50 fps) instead of 25 fps?\nOnly useful for video-shot material (TV, concerts, sports). Animation and film gain nothing." \
-            "false|No (recommended)" "true|Yes" || return 1
+        PickOption DoubleRate "If real interlaced video is found: keep all 50 moments per second?" \
+            "false|No - 25 fps (recommended)|The normal look. Smaller files, faster." \
+            "true|Yes - 50 fps|Smoother in fast motion, but the files are larger and encoding takes longer. Only video-shot material (TV, concerts, sports) gains from it; animation and film do not." || return 1
     fi
-    PickOption KeepBorders "Black borders" "false|Remove automatically (recommended)" "true|Keep" || return 1
-    PickOption AudioMode "Audio. The original is kept unchanged unless you switch processing on here." \
-        "copy|Original audio, unchanged (default)" \
-        "auto|Processing on: measure each track, repair only what is wrong (noise, hum, clipping, fake stereo), lossless FLAC" \
-        "clean|Processing on: same fixed noise filter on all tracks, lossless FLAC" || return 1
-    if [[ $AudioMode != copy ]]; then
-        PickOption AudioEnhance "Audio enhancement: harmonic exciter (classic, no AI).\nIt invents extra overtones, so dull old tracks sound brighter. It does not restore real detail and can sound harsh on speech. Compare before you keep it." \
-            "off|Off (recommended)" "light|Light (exciter)" "medium|Medium (exciter + dynamics crystalizer)" || return 1
-    fi
-    PickOption Codec "Video codec" \
-        "x265|x265 / HEVC 10 bit (small, recommended)" "x264|x264 / H.264 10 bit (more compatible)" || return 1
+    PickOption KeepBorders "Black borders" \
+        "false|Remove automatically (recommended)|Finds black bars at the edges and cuts them off so the picture fills the frame." \
+        "true|Keep|Leave the picture exactly as it is on the disc." || return 1
+    PickOption AudioMode "Audio" \
+        "copy|Original audio, unchanged (default)|An exact copy of the DVD sound. No quality loss." \
+        "auto|Smart repair|Every track is measured and only real problems are fixed: hiss, mains hum, clipped peaks, fake stereo. A track without problems stays unchanged. Saved losslessly (FLAC), so files get larger." \
+        "clean|Clean all tracks|The same noise filter is applied to all tracks, whether they need it or not. Saved losslessly (FLAC)." || return 1
+    PickOption Codec "Video format" \
+        "x265|x265 / HEVC (recommended)|Usually about a third smaller than H.264 at the same quality; slower to encode. Plays on all modern devices. 10 bit avoids banding in smooth areas." \
+        "x264|x264 / H.264|Plays on practically every device, but files are larger. 10 bit, so very old TVs may refuse it." || return 1
     [[ $Codec == x265 ]] && Default=18
-    AskNumber Crf "Quality (CRF): lower means better quality and larger files. 16-20 is usual. Suggested: $Default" 0 51
-    PickOption Preset "Encoder speed" "medium|Medium (faster)" "slow|Slow (recommended)" "slower|Slower (a bit smaller)" || return 1
-    PickOption KeepTemp "Keep temporary files after each disc? (needs a lot of space, saves the extraction on a rerun)" \
-        "false|No" "true|Yes" || return 1
-    PickOption Overwrite "Results that already exist" "false|Skip them (recommended)" "true|Overwrite" || return 1
+    AskNumber Crf "Quality (CRF): lower is better and bigger. 18 is visually near-perfect for DVD material, 20-22 saves space with a slight loss. Suggested: $Default" 0 51
+    PickOption Preset "Encoder speed" \
+        "medium|Medium - faster|Quicker, files a bit larger for the same quality." \
+        "slow|Slow (recommended)|Good compression at a reasonable time." \
+        "slower|Slower - a bit smaller|Slightly smaller files for the same quality; takes noticeably longer." || return 1
+    PickOption LiveInterval "Live preview while encoding" \
+        "10|Every 10 seconds (recommended)|While a title is encoded, the original and the restored picture of the part being worked on are shown side by side, refreshed every 10 seconds. Needs the chafa package to draw images in the terminal." \
+        "5|Every 5 seconds|Same, refreshed more often." \
+        "0|Off - progress bar only|No pictures during encoding." || return 1
+    PickOption KeepTemp "Keep temporary files after each disc?" \
+        "false|No|Frees the disk space (several GB per disc) when the disc is done." \
+        "true|Yes|Keeps the extracted titles, so running the same disc again with other settings skips the extraction. Needs a lot of space." || return 1
+    PickOption Overwrite "Results that already exist" \
+        "false|Skip them (recommended)|Finished episodes are not made again." \
+        "true|Overwrite|Make them again." || return 1
     if [[ $AiTools == true ]]; then CustomizeAi || return 1; fi
 }
 
@@ -491,15 +584,21 @@ ARMODELEOF
 
 # AI options (video model, runtime, interpolation, audio)
 CustomizeAi() {
-    local Labels=() I Choice
+    local Labels=() Helps=() I Choice
     while true; do
         ScanModels
         Labels=("Off (no AI model)")
-        for I in "${!ModelFiles[@]}"; do Labels+=("${ModelFiles[$I]##*/}   ($(du -h "${ModelFiles[$I]}" | cut -f1))"); done
+        Helps=("Use the classic scaling method chosen above.")
+        for I in "${!ModelFiles[@]}"; do
+            Labels+=("${ModelFiles[$I]##*/}   ($(du -h "${ModelFiles[$I]}" | cut -f1))")
+            Helps+=("Use this model. Its scale (1x, 2x, 4x) is detected automatically.")
+        done
         Labels+=("Download the AnimeJaNai models (about 6 MB)" "Enter the path of an .onnx model...")
+        Helps+=("Anime upscalers trained on drawn art: instead of just enlarging, they redraw lines and flat colors sharply. Much slower than classic scaling; a GPU helps a lot." "Use any ONNX upscaler, denoiser or deblocker you already have.")
         MenuStart=0
         for I in "${!ModelFiles[@]}"; do [[ ${ModelFiles[$I]} == "$AiModel" ]] && MenuStart=$(( I + 1 )); done
-        Menu "AI video model (upscaler, denoiser or deblocker, any ONNX model)\n${Dim}  Anime upscalers like AnimeJaNai work best; the model's scale (1x, 2x, 4x) is detected automatically.${Reset}" "${Labels[@]}" || return 1
+        MenuHelp=("${Helps[@]}")
+        Menu "AI video model (upscaler, denoiser or deblocker)" "${Labels[@]}" || return 1
         Choice=$MenuChoice
         if (( Choice == 0 )); then AiModel=""; break
         elif (( Choice <= ${#ModelFiles[@]} )); then AiModel=${ModelFiles[$(( Choice - 1 ))]}; break
@@ -512,57 +611,65 @@ CustomizeAi() {
             Fail "Not an .onnx file: $Answer"; Pause
         fi
     done
-    PickOption AiProvider "AI runtime device" \
-        "auto|Automatic (NVIDIA CUDA if available, otherwise CPU)" "cuda|NVIDIA CUDA" "rocm|AMD ROCm" "cpu|CPU only" || return 1
-    PickOption AiTile "Tile size for the AI model (smaller uses less memory)" \
-        "0|Whole frame (needs a lot of memory)" "128|128" "256|256 (recommended)" "512|512" || return 1
-    PickOption AiInterpolate "AI frame interpolation (RIFE). Experimental, untested, downloads PyTorch (about 2 GB).\nUsually unwanted for anime (soap opera effect)." \
-        "0|Off (recommended)" "2|2x frame rate" || return 1
-    PickOption AiAudio "AI audio processing (experimental, untested, mono and stereo tracks only)" \
+    PickOption AiProvider "AI processing device" \
+        "auto|Automatic (recommended)|Uses an NVIDIA graphics card if there is one, otherwise the processor." \
+        "cuda|NVIDIA graphics card" \
+        "rocm|AMD graphics card" \
+        "cpu|Processor only|Works everywhere, but is very slow with AI models." || return 1
+    PickOption AiTile "Tile size (the picture is processed in pieces)" \
+        "0|Whole picture|Fastest, but needs a lot of memory." \
+        "128|128|Least memory, a bit slower." \
+        "256|256 (recommended)|Good balance." \
+        "512|512|More memory, a bit faster." || return 1
+    PickOption AiInterpolate "AI frame interpolation (RIFE). Experimental and untested; downloads about 2 GB." \
+        "0|Off (recommended)|Keep the original frame rate." \
+        "2|2x frame rate|Invents in-between frames for smoother motion. Often looks like a soap opera and is usually unwanted for anime and film." || return 1
+    PickOption AiAudio "AI audio processing (experimental, untested, mono and stereo only)" \
         "off|Off (recommended)" \
-        "denoise|Noise cleanup (DeepFilterNet)" \
-        "superres|Bandwidth extension (AudioSR, needs Python 3.11 or older, large download)" || return 1
+        "denoise|Noise cleanup (DeepFilterNet)|A neural network removes background noise from speech." \
+        "superres|Bandwidth extension (AudioSR)|Invents the missing high frequencies of old, dull-sounding audio. Needs Python 3.11 or older and a very large download." || return 1
 }
 
-# Every advanced value as "label|variable|kind"; kind is "num:min:max" or "pick:a,b,c"
+# Every advanced value as "label|variable|kind|explanation"; kind is "num:min:max" or "pick:a,b,c"
 AdvancedItems=(
-    "Denoise strength, luma threshold (0 = use the preset)|DenoiseValue|num:0:2000"
-    "Chroma denoise strength in % of luma (raise for colored noise)|ChromaPercent|num:0:300"
-    "Dropout and streak threshold|SpotsValue|num:1:5000"
-    "Audio rumble filter in Hz (0 = off; turning it on re-encodes every track)|RumbleHz|num:0:200"
-    "Audio noise filter, medium noise (dB)|NoiseMedium|num:1:40"
-    "Audio noise filter, strong noise (dB)|NoiseStrong|num:1:40"
-    "Test clip length (seconds)|TestSeconds|num:3:600"
-    "Test clip start (% of the title)|TestStartPercent|num:0:90"
-    "Preview: one frame every N seconds|PreviewInterval|num:5:3600"
-    "Preview: maximum frames per title|PreviewMax|num:1:200"
-    "Color tags in the video file|ColorTags|pick:auto,off"
-    "Container|Container|pick:mkv,mp4"
-    "ddrescue: retries for bad sectors|RescueRetries|num:0:20"
-    "Archive: stop a tool after N minutes without any progress|StallMinutes|num:1:120"
+    "Noise removal strength (0 = use the preset)|DenoiseValue|num:0:2000|A number instead of the preset (Light 70, Normal 130, Strong 220). Higher removes more noise and also more fine detail."
+    "Color noise removal, % of the above|ChromaPercent|num:0:300|Strength of the color-noise removal relative to the brightness-noise removal. Raise it if colored speckles remain; lower it if colors look washed out."
+    "Dropout detection threshold|SpotsValue|num:1:5000|How much motion is trusted when looking for dropouts. Higher finds more flecks but can wrongly touch fast action. Default 400."
+    "Audio rumble filter in Hz (0 = off)|RumbleHz|num:0:200|Cuts very low rumble below this frequency from the audio. Turning it on re-encodes every track."
+    "Audio noise filter, medium noise (dB)|NoiseMedium|num:1:40|How strongly hiss is reduced on tracks measured as medium noisy. Only used with audio processing on."
+    "Audio noise filter, strong noise (dB)|NoiseStrong|num:1:40|How strongly hiss is reduced on tracks measured as very noisy. Too high can damage speech. Only used with audio processing on."
+    "Preview: one frame every N seconds|PreviewInterval|num:5:3600|Spacing of the still frames in the before/after preview."
+    "Preview: maximum frames per title|PreviewMax|num:1:200|Upper limit of still frames per title in the before/after preview."
+    "Color tags in the video file|ColorTags|pick:auto,off|auto writes the color standard (BT.709 after upscaling) into the file so players show correct colors. off writes nothing."
+    "Container|Container|pick:mkv,mp4|mkv keeps everything (chapters, DVD subtitles). mp4 plays on more devices but drops the DVD's picture-based subtitles."
+    "Rescue copy: retries for bad spots|RescueRetries|num:0:20|How often unreadable spots are read again in rescue mode. More retries can recover more, and take longer."
+    "Archive: stop after N minutes without progress|StallMinutes|num:1:120|If a disc stops responding, the copy is stopped after this many minutes and the rescue method takes over."
 )
 
 AdvancedSettings() {
-    local Labels=() Item Label Var Kind Choices Options=() Values=() Min Max I Pos=0
+    local Labels=() Helps=() Item Label Var Kind Help Choices Options=() Values=() Min Max I Pos=0
     while true; do
-        Labels=()
+        Labels=(); Helps=()
         for Item in "${AdvancedItems[@]}"; do
-            Label=${Item%%|*}; Var=${Item#*|}; Var=${Var%%|*}
-            Labels+=("$(printf '%-62s %s' "$Label" "[${!Var}]")")
+            IFS='|' read -r Label Var Kind Help <<< "$Item"
+            Labels+=("$(printf '%-52s %s' "$Label" "[${!Var}]")")
+            Helps+=("$Help")
         done
         Labels+=("Reset all advanced values to the defaults")
+        Helps+=("")
         MenuStart=$Pos
-        Menu "Advanced settings. Enter changes a value.\n${Dim}  Container mp4 drops the DVD's bitmap subtitles. The audio values only matter when audio processing is switched on.${Reset}" "${Labels[@]}" || return 0
+        MenuHelp=("${Helps[@]}")
+        Menu "Advanced settings. Enter changes a value." "${Labels[@]}" || return 0
         Pos=$MenuChoice
         if (( MenuChoice == ${#AdvancedItems[@]} )); then
-            SetDefaultAdvanced; continue
+            SetDefaultAdvanced; SaveSettings; continue
         fi
         Item=${AdvancedItems[$MenuChoice]}
-        Label=${Item%%|*}; Var=${Item#*|}; Var=${Var%%|*}; Kind=${Item##*|}
+        IFS='|' read -r Label Var Kind Help <<< "$Item"
         case $Kind in
             num:*)
                 IFS=: read -r _ Min Max <<< "$Kind"
-                AskNumber "$Var" "$Label" "$Min" "$Max" ;;
+                AskNumber "$Var" "$Label\n\n${Dim}$Help${Reset}" "$Min" "$Max" ;;
             pick:*)
                 Choices=${Kind#pick:}
                 Options=()
@@ -578,20 +685,13 @@ AdvancedSettings() {
 # Environment: check and install
 # ------------------------------------------------------------
 
-HasDvdvideoDemuxer() { ffmpeg -hide_banner -demuxers 2>/dev/null | grep -qw dvdvideo; }
+HasDvdvideoDemuxer() { grep -qw dvdvideo < <(ffmpeg -hide_banner -demuxers 2>/dev/null); }
 
-HasLibdvdcss() { ldconfig -p 2>/dev/null | grep -q libdvdcss; }
+HasLibdvdcss() { grep -q libdvdcss < <(ldconfig -p 2>/dev/null); }
 
-# Prefer the private environment, otherwise use the system Python
+# Prefer the private environment, otherwise use the system Python (VapourSynth scripts run under it directly)
 UseVenv() {
-    if [[ -x "$VenvDir/bin/vspipe" && -x "$VenvDir/bin/python3" ]]; then
-        PyBin="$VenvDir/bin/python3"
-        VspipeBin="$VenvDir/bin/vspipe"
-        "$VenvDir/bin/vapoursynth" config >/dev/null 2>&1     # lets vspipe find its Python
-    else
-        PyBin="python3"
-        VspipeBin="vspipe"
-    fi
+    if [[ -x "$VenvDir/bin/python3" ]]; then PyBin="$VenvDir/bin/python3"; else PyBin="python3"; fi
 }
 
 # CheckEnv [show]  uses EnvScope (archive, repair, restore or all).
@@ -625,7 +725,7 @@ CheckEnv() {
     fi
     if [[ $EnvScope == archive || $EnvScope == all ]]; then
         if [[ $DiskFixLoaded == true ]]; then Say "  ok       DiskFix.sh (key handshake for protected DVDs)"
-        else Say "  missing  DiskFix.sh next to this script (protected DVDs may fail)"; fi
+        else Say "  missing  DiskFix.sh: put it in the same folder as this script ($ScriptDir), otherwise protected DVDs may fail"; fi
     fi
     if [[ $EnvScope == all ]]; then
         for Lib in libaacs libbluray libbdplus; do
@@ -633,7 +733,7 @@ CheckEnv() {
         done
     fi
     (( PyNeeded )) || return 0
-    if [[ -x "$VenvDir/bin/vspipe" ]]; then
+    if [[ -x "$VenvDir/bin/python3" ]]; then
         Say "  ok       private Python environment: $VenvDir"
     else
         Say "  missing  private Python environment with VapourSynth and plugins (installed with pip)"
@@ -668,7 +768,7 @@ print(f"RESULT={1 if Bad else 0}")
 ARCHECKEOF
 )
     [[ $Show == show ]] && printf '%s\n' "$Report" | grep -v '^RESULT='
-    printf '%s\n' "$Report" | grep -q '^RESULT=0' || NeedPy=1
+    grep -q '^RESULT=0' <<< "$Report" || NeedPy=1
     [[ $AiTools == true ]] || return 0
     if "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then
         Say "  ok       AI video runtime (onnxruntime, py7zr)"
@@ -775,7 +875,6 @@ InstallEnv() {
             fi
             "$VenvDir/bin/pip" install --upgrade pip >/dev/null 2>&1
             "$VenvDir/bin/pip" install "${PyPackages[@]}" || { Fail "pip install failed (internet connection?)."; Pause; return 0; }
-            "$VenvDir/bin/vapoursynth" config >/dev/null 2>&1 || Warn "'vapoursynth config' failed, vspipe may not find its Python."
         fi
     fi
     UseVenv
@@ -938,12 +1037,35 @@ ScanDisc() {
 }
 
 # Show an image in the terminal when chafa is installed
+# Draw an image in the terminal with chafa (it picks sixel, kitty or plain blocks by itself)
 ShowImage() {
+    local Cols Rows
     HasCmd chafa || return 1
-    chafa --size="${COLUMNS:-100}x18" "$1" 2>/dev/null
+    Cols=$(tput cols 2>/dev/null || echo 100)
+    Rows=$(tput lines 2>/dev/null || echo 40)
+    chafa --size="${Cols}x$(( Rows - 6 ))" "$1" 2>/dev/null
 }
 
-HasLib() { ldconfig -p 2>/dev/null | grep -q "$1"; }
+# BrowsePreview <folder> <pattern> <caption>  -> shows the images one after the other in the terminal
+BrowsePreview() {
+    local List=() I Count Key
+    mapfile -t List < <(find "$1" -name "$2" | sort)
+    Count=${#List[@]}
+    if (( Count == 0 )); then Warn "No preview frames were made."; Pause; return 1; fi
+    for I in "${!List[@]}"; do
+        Header
+        Info "Frame $(( I + 1 )) of $Count: ${List[$I]##*/}   ($3)"
+        ShowImage "${List[$I]}" || Warn "chafa could not draw the image."
+        printf '\n%s  Any key: next frame   q: stop%s' "$Dim" "$Reset"
+        IFS= read -rsn1 Key
+        [[ $Key == q || $Key == Q ]] && break
+    done
+    printf '\n'
+    Info "The images are saved in: $1"
+    Pause
+}
+
+HasLib() { grep -q "$1" < <(ldconfig -p 2>/dev/null); }
 
 # EnsureTools <tool...>: install what is missing (asks first). "lib:name" checks a library.
 # Returns 0 when everything is there.
@@ -971,44 +1093,6 @@ EnsureTools() {
 # ------------------------------------------------------------
 # Archive
 # ------------------------------------------------------------
-
-# Still frames from the titles of a DVD (three per title), shown in the terminal and saved
-PreviewDisc() {
-    local Dev=$1 Dir Tmp Ix Pct Files=() Name
-    HasCmd mpv || { Fail "mpv is needed for the disc preview."; Pause; return 1; }
-    Name=$(SafeName "${DiscName:-disc}")
-    Dir="${ArchiveDir:-$DataDir/Archive}/Preview-$Name"
-    WorkDir=$(mktemp -d); Defer "rm -rf '$WorkDir'"
-    mkdir -p "$Dir"
-    Header
-    Info "Reading the title list..."
-    ScanDisc "$Dev" || { Fail "Could not read the title list (is this a DVD-Video disc?)."; Pause; return 1; }
-    for Ix in "${TitleIxList[@]}"; do
-        Files=()
-        for Pct in 20 50 80; do
-            Tmp="$WorkDir/frame"; rm -rf "$Tmp"; mkdir -p "$Tmp"
-            FixRun "$Dev" mpv --no-config --really-quiet --no-input-terminal --dvd-device="$Dev" "dvd://$Ix" \
-                --start="${Pct}%" --frames=1 --no-audio --sid=no --vo=image --vo-image-format=png \
-                --vo-image-outdir="$Tmp" </dev/null >/dev/null 2>&1
-            if [[ -f $Tmp/00000001.png ]]; then
-                mv "$Tmp/00000001.png" "$Dir/Title$(printf '%02d' "$Ix")_${Pct}pct.png"
-                Files+=("$Dir/Title$(printf '%02d' "$Ix")_${Pct}pct.png")
-            fi
-        done
-        if (( ${#Files[@]} == 3 )); then
-            ffmpeg -nostdin -v error -y -i "${Files[0]}" -i "${Files[1]}" -i "${Files[2]}" \
-                -filter_complex "[0]scale=480:-2[a];[1]scale=480:-2[b];[2]scale=480:-2[c];[a][b][c]hstack=inputs=3" \
-                "$Dir/Title$(printf '%02d' "$Ix")_sheet.png" 2>/dev/null
-            Info "Title $Ix (20%, 50%, 80%):"
-            ShowImage "$Dir/Title$(printf '%02d' "$Ix")_sheet.png"
-        else
-            Info "Title $Ix: ${#Files[@]} frame(s)"
-        fi
-    done
-    OpenFolder "$Dir"
-    Pause
-}
-
 # AskDiscName <device>  -> DiscName (every disc gets its own folder)
 AskDiscName() {
     local Label Default
@@ -1034,12 +1118,9 @@ AskArchiveFolder() {
     mkdir -p "$ArchiveDir" || { Fail "Cannot create $ArchiveDir"; Pause; return 1; }
     SetConfig ArchiveDir "$ArchiveDir"
     ArchiveTarget="$ArchiveDir/$DiscName"
-    ResumeImage=0
     if [[ -e $ArchiveTarget ]]; then
-        if [[ -f $ArchiveTarget/disc.map ]] &&
-           AskYesNo "There is an unfinished image in\n  $ArchiveTarget\n\nContinue it?"; then
-            ResumeImage=1
-        else
+        if ! { [[ -f $ArchiveTarget/disc.map ]] &&
+               AskYesNo "There is an unfinished copy in\n  $ArchiveTarget\n\nContinue it?"; }; then
             ArchiveTarget="$ArchiveDir/$DiscName-$(date +%Y%m%d-%H%M%S)"
         fi
     fi
@@ -1061,6 +1142,16 @@ CheckSpace() {
 
 PathSize() { du -sb "$1" 2>/dev/null | cut -f1; }
 
+# SourceBytes <drive, image file or folder>  -> size in bytes (0 if unknown)
+SourceBytes() {
+    local Size=""
+    if [[ -b $1 ]]; then Size=$(blockdev --getsize64 "$1" 2>/dev/null)
+    elif [[ -f $1 ]]; then Size=$(stat -c %s "$1" 2>/dev/null)
+    elif [[ -d $1 ]]; then Size=$(PathSize "$1")
+    fi
+    echo "${Size:-0}"
+}
+
 KillTree() {
     local Child
     for Child in $(pgrep -P "$1" 2>/dev/null); do KillTree "$Child"; done
@@ -1078,87 +1169,132 @@ CountErrors() {
 # Runs the command, shows and logs its output, and stops it only when the progress path has not
 # grown for StallMinutes minutes (a disc that no longer reads). Returns the exit code of the
 # command, or 124 when it was stopped for lack of progress.
+# RunWatched <progress path> <logfile> <command...>
+# Runs the command with all its output going to the log, and shows a single status line instead:
+# percent, amount, speed and time left (WatchTotal = total bytes, 0 when unknown; WatchLabel = text).
+# The output of this run is also left in StepLog for the caller to inspect.
+# An empty progress path shows a spinner with the elapsed time and never stops the command.
+# Otherwise the command is stopped when the path has not changed for StallMinutes minutes.
+# Returns the exit code of the command, or 124 when it was stopped for lack of progress.
 RunWatched() {
-    local Path=$1 Log=$2 Pid Size Last=-1 Idle=0 Limit Step=${WatchStep:-5} Rc
+    local Path=$1 Log=$2 Size Last=0 Idle=0 Limit Rc Start=$SECONDS Rate=0 Now Prev Step Inst Pct Eta Line Cols Wide Tick=0
     shift 2
-    Limit=$(awk -v M="$StallMinutes" 'BEGIN { printf "%d", M * 60 }')
-    "$@" > >(tee -a "$Log") 2>&1 &
-    Pid=$!
-    while kill -0 "$Pid" 2>/dev/null; do
-        sleep "$Step"
-        Size=$(PathSize "$Path"); Size=${Size:-0}
-        if [[ $Size != "$Last" ]]; then Last=$Size; Idle=0; else Idle=$(( Idle + Step )); fi
-        if (( Idle >= Limit )); then
-            KillTree "$Pid"
-            sleep 2
-            kill -KILL "$Pid" 2>/dev/null
-            wait "$Pid" 2>/dev/null
-            sleep 0.3
-            return 124
+    Limit=$(( StallMinutes * 60 ))
+    StepLog="$TempRoot/step.log"
+    : > "$StepLog"
+    printf '\n--- %s: %s\n' "$(date '+%F %T')" "$*" >> "$Log"
+    [[ -n $Path ]] && { Last=$(PathSize "$Path"); Last=${Last:-0}; }
+    "$@" >> "$StepLog" 2>&1 </dev/null &
+    BgPid=$!
+    Prev=$SECONDS
+    TtyQuiet
+    while kill -0 "$BgPid" 2>/dev/null; do
+        sleep 1
+        Now=$SECONDS; Step=$(( Now - Prev )); (( Step < 1 )) && Step=1; Prev=$Now
+        Tick=$(( Tick + 1 )); Cols=$(TermCols)
+        if [[ -z $Path ]]; then
+            printf -v Line '  %s %s  %s' "${Spin[Tick % ${#Spin[@]}]}" "$WatchLabel" "$(FmtTime $(( Now - Start )))"
+        else
+            Size=$(PathSize "$Path"); Size=${Size:-0}
+            if [[ $Size != "$Last" ]]; then
+                Inst=$(( (Size - Last) / Step )); (( Inst < 0 )) && Inst=0
+                if (( Rate == 0 )); then Rate=$Inst; else Rate=$(( (Rate * 7 + Inst) / 8 )); fi
+                Last=$Size; Idle=0
+            else
+                Idle=$(( Idle + Step )); Rate=$(( Rate * 7 / 8 ))
+            fi
+            if (( Idle >= Limit )); then
+                KillTree "$BgPid"; sleep 2; kill -KILL "$BgPid" 2>/dev/null
+                wait "$BgPid" 2>/dev/null
+                BgPid=""
+                printf '\r\e[K'; TtyBack
+                cat "$StepLog" >> "$Log"
+                sleep 0.3
+                return 124
+            fi
+            if (( WatchTotal > 0 )); then
+                Pct=$(( Size * 100 / WatchTotal )); (( Pct > 99 )) && Pct=99
+                Wide=$(( Cols - ${#WatchLabel} - 54 )); (( Wide > 30 )) && Wide=30; (( Wide < 8 )) && Wide=8
+                Eta=""
+                (( Rate > 0 && WatchTotal > Size )) && Eta="   $(FmtTime $(( (WatchTotal - Size) / Rate ))) left"
+                printf -v Line '  %s  [%s] %3d%%  %s of %s  %s/s%s' "$WatchLabel" "$(Bar "$Pct" "$Wide")" "$Pct" \
+                    "$(FmtSize "$Size")" "$(FmtSize "$WatchTotal")" "$(FmtSize "$Rate")" "$Eta"
+            else
+                printf -v Line '  %s  %s  %s/s  %s' "$WatchLabel" "$(FmtSize "$Size")" "$(FmtSize "$Rate")" "$(FmtTime $(( Now - Start )))"
+            fi
         fi
+        printf '\r\e[K%s' "${Line:0:Cols-1}"
     done
-    wait "$Pid"; Rc=$?
+    wait "$BgPid"; Rc=$?
+    BgPid=""
+    printf '\r\e[K'; TtyBack
+    cat "$StepLog" >> "$Log"
     sleep 0.3
     return $Rc
 }
 
 # ImageDisc <device> <folder>  -> bit-exact image (disc.iso + disc.map). Returns 0 when no bad areas are left.
 # The files stay in place on failure so the run can be resumed.
+# ImageDisc <device> <folder>  -> bit-exact image (disc.iso + disc.map). Returns 0 when no bad areas are left.
+# The files stay in place on failure so the run can be resumed.
 ImageDisc() {
-    local Dev=$1 Dir=$2 Iso="$2/disc.iso" Map="$2/disc.map"
+    local Dev=$1 Dir=$2 Iso="$2/disc.iso" Map="$2/disc.map" Readable
     mkdir -p "$Dir"
-    Info "Imaging $Dev with ddrescue (pass 1: quick, skips hard areas)..."
-    FixRun "$Dev" ddrescue -b 2048 -n -T "${StallMinutes}m" "$Dev" "$Iso" "$Map"
-    Info "Pass 2: retrying bad areas ($RescueRetries retries)..."
-    FixRun "$Dev" ddrescue -b 2048 -d -r"$RescueRetries" -T "${StallMinutes}m" "$Dev" "$Iso" "$Map"
+    WatchLabel="Reading the disc"; WatchTotal=$(SourceBytes "$Dev")
+    RunWatched "$Iso" "$ArchiveLog" FixRun "$Dev" ddrescue -q -b 2048 -n -T "${StallMinutes}m" "$Dev" "$Iso" "$Map"
+    if ! ddrescuelog -D "$Map" >/dev/null 2>&1; then
+        WatchLabel="Retrying unreadable areas"; WatchTotal=0
+        RunWatched "" "$ArchiveLog" FixRun "$Dev" ddrescue -q -b 2048 -d -r"$RescueRetries" -T "${StallMinutes}m" "$Dev" "$Iso" "$Map"
+    fi
     if ddrescuelog -D "$Map" >/dev/null 2>&1; then
-        Info "The image is complete."
         return 0
     fi
-    ddrescuelog -t "$Map" 2>/dev/null
-    Warn "The image has unreadable areas (they stay as gaps). The map file is kept so the run can be resumed."
+    ddrescuelog -t "$Map" >> "$ArchiveLog" 2>&1
+    Readable=$(ddrescuelog -t "$Map" 2>/dev/null | awk '/rescued:/ { gsub(/[()%]/, "", $(NF)); print $(NF); exit }')
+    Warn "Some areas could not be read${Readable:+ ($Readable% of the disc was read)}. They stay as gaps; the unfinished copy is kept so the run can be resumed."
     return 1
 }
 
 ArchiveDvdPlain() {
-    local Log="$ArchiveDir/.$DiscName.log" Rc=0 Errors
-    Info "Archiving $DiscDevice -> $ArchiveDir/$DiscName"
-    : > "$Log"
-    RunWatched "$ArchiveDir/$DiscName" "$Log" \
+    local Rc=0 Errors
+    WatchLabel="Copying the DVD"; WatchTotal=$(SourceBytes "$DiscDevice")
+    RunWatched "$ArchiveTarget" "$ArchiveLog" \
         FixRun "$DiscDevice" env LC_ALL=C dvdbackup -i "$DiscDevice" -M -v -o "$ArchiveDir" -n "$DiscName" || Rc=$?
-    Errors=$(CountErrors "$Log")
-    if (( Rc == 0 && Errors == 0 )); then rm -f "$Log"; return 0; fi
+    Errors=$(CountErrors "$StepLog")
+    (( Rc == 0 && Errors == 0 )) && return 0
     if (( Rc == 124 )); then
-        Fail "dvdbackup made no progress for $StallMinutes minutes and was stopped."
+        Warn "The disc stopped responding (no progress for $StallMinutes minutes)."
     else
-        Fail "dvdbackup reported $Errors read error(s) (exit code $Rc)."
+        Warn "The disc has read errors."
     fi
-    Info "Switching to ddrescue: the disc is imaged first, then dvdbackup runs on the image."
-    ArchiveDvdFromImage && rm -f "$Log"
+    Info "Trying the rescue method: the disc is read into an image first, then the copy is made from the image."
+    ArchiveDvdFromImage
 }
 
 # Image the disc with ddrescue, then let dvdbackup read the image (no read errors are possible there)
+# Image the disc, then build the DVD copy from the image (no read errors are possible there)
 ArchiveDvdFromImage() {
     local Iso="$ArchiveTarget/disc.iso" Map="$ArchiveTarget/disc.map" Complete=0 Rc=0 Part
     CheckSpace "$DiscDevice" || return 1
-    Info "Step 1/3: authenticating the drive (needed for encrypted discs)..."
-    FixRun "$DiscDevice" dvdbackup -i "$DiscDevice" -I >/dev/null 2>&1
-    Info "Step 2/3: rescuing the disc to a temporary image..."
+    Info "Step 1/3: preparing the drive..."
+    FixRun "$DiscDevice" dvdbackup -i "$DiscDevice" -I >> "$ArchiveLog" 2>&1
+    Info "Step 2/3: reading the disc into an image..."
     ImageDisc "$DiscDevice" "$ArchiveTarget" && Complete=1
     if (( ! Complete )); then
-        AskYesNo "Extract the disc structure from the incomplete image anyway?" || return 1
+        AskYesNo "Part of the disc could not be read.\n\nBuild the copy from the incomplete image anyway?" || return 1
         Header
     fi
-    Info "Step 3/3: extracting the disc structure from the image..."
+    Info "Step 3/3: building the copy from the image..."
     for Part in VIDEO_TS AUDIO_TS; do          # the partial result of the failed first try
         [[ -d $ArchiveTarget/$Part ]] && mv "$ArchiveTarget/$Part" "$ArchiveTarget/partial-$Part"
     done
-    FixRun "$Iso" env LC_ALL=C dvdbackup -i "$Iso" -M -v -o "$ArchiveDir" -n "$DiscName" || Rc=$?
+    WatchLabel="Building the copy"; WatchTotal=$(SourceBytes "$Iso")
+    RunWatched "$ArchiveTarget/VIDEO_TS" "$ArchiveLog" \
+        FixRun "$Iso" env LC_ALL=C dvdbackup -i "$Iso" -M -v -o "$ArchiveDir" -n "$DiscName" || Rc=$?
     if (( Rc == 0 )); then
         rm -rf "$ArchiveTarget"/partial-VIDEO_TS "$ArchiveTarget"/partial-AUDIO_TS
         if (( Complete )); then
             rm -f "$Iso" "$Map"
-            Info "Temporary image removed."
         else
             Warn "The image was kept: $Iso"
         fi
@@ -1172,82 +1308,87 @@ ArchiveDvdFromImage() {
 }
 
 # BdCopy <source> <keydb> <log>  -> whole-disc copy with bluraybackup into ArchiveTarget (source: drive or image)
+# BdCopy <source> <keydb> <log>  -> decrypted whole-disc copy into ArchiveTarget (source: drive or image)
 BdCopy() {
     local Source=$1 Db=$2 Log=$3 Style Rc=0
     mkdir -p "$ArchiveTarget"
-    if bluraybackup -h 2>&1 | grep -qE -- '(--device|-d[[:space:],=])'; then Style=options; else Style=positional; fi
-    : > "$Log"
+    if grep -qE -- '(--device|-d[[:space:],=])' < <(bluraybackup -h 2>&1); then Style=options; else Style=positional; fi
+    WatchLabel="Copying the disc"; WatchTotal=$(SourceBytes "$Source")
     if [[ $Style == options ]]; then
-        (cd "$ArchiveTarget" && RunWatched "$ArchiveTarget" "$Log" \
-            FixRun "$Source" env LC_ALL=C bluraybackup -d "$Source" -k "$Db") || Rc=$?
+        RunWatched "$ArchiveTarget/BDMV" "$Log" \
+            FixRun "$Source" env -C "$ArchiveTarget" LC_ALL=C bluraybackup -d "$Source" -k "$Db" || Rc=$?
     else
-        (cd "$ArchiveTarget" && RunWatched "$ArchiveTarget" "$Log" \
-            FixRun "$Source" env LC_ALL=C bluraybackup "$Source" "$Db") || Rc=$?
+        RunWatched "$ArchiveTarget/BDMV" "$Log" \
+            FixRun "$Source" env -C "$ArchiveTarget" LC_ALL=C bluraybackup "$Source" "$Db" || Rc=$?
     fi
     [[ -d $ArchiveTarget/BDMV ]] || Rc=1
     return $Rc
 }
 
 ArchiveBluray() {
-    local Content=$1 Mode=$2 Choice Db Rc=0 Reason ImageDone=0 Log="$ArchiveDir/.$DiscName.bd.log" Iso="$ArchiveTarget/disc.iso" Part
+    local Content=$1 Mode=$2 Choice Db Rc=0 Reason ImageDone=0 Iso="$ArchiveTarget/disc.iso" Part
     if [[ $Content == uhd ]]; then
         Fail "Ultra HD Blu-ray is not supported (AACS 2.0 and drive firmware restrictions)."
         return 1
     fi
     Db=$(KeydbPath)
     BlurayKeyState "$DiscDevice"
+    # KeyState and DiscId are set by BlurayKeyState (DiskFix.sh)
+    # shellcheck disable=SC2154
     case $KeyState in
         ok)        Reason="" ;;
-        no-aacs)   Reason="This disc has no AACS data (it is not AACS-protected)." ;;
-        no-file)   Reason="There is no $Db." ;;
-        lowercase) Reason="keydb.cfg is in lowercase. It must be named KEYDB.cfg." ;;
-        no-entry)  Reason="$Db has no entry for this disc." ;;
+        no-aacs)   Reason="This disc has no copy protection data." ;;
+        no-file)   Reason="There is no key file ($Db)." ;;
+        lowercase) Reason="The key file is named keydb.cfg. It must be named KEYDB.cfg." ;;
+        no-entry)  Reason="The key file has no entry for this disc." ;;
         no-keys)   Reason="The entry for this disc contains no keys." ;;
         *)         Reason="The disc could not be read for the key check." ;;
     esac
-    [[ -n $DiscId ]] && Info "Disc ID: $DiscId"
+    [[ -n $DiscId ]] && printf '%s Disc ID: %s\n' " " "$DiscId" >> "$ArchiveLog"
     if [[ $KeyState == ok && $Mode != repair ]]; then
         MenuStart=0
-        Menu "Blu-ray: a key entry exists.\n${Dim}  A backup always means the whole disc.${Reset}" \
-            "Decrypted folder copy (bluraybackup)" \
-            "Encrypted bit-exact image (ddrescue, needs no keys)" \
+        MenuHelp=("Copies the whole disc into a folder and removes the copy protection, so the files play anywhere. A Blu-ray copy always means the complete disc, not just the main film." \
+                  "A bit-exact image that stays encrypted. It needs no key to make, but it needs the key again whenever you play it." \
+                  "Makes both.")
+        Menu "Blu-ray: a key entry exists for this disc." \
+            "Decrypted folder copy (recommended)" \
+            "Encrypted image copy" \
             "Both" || return 1
         Choice=$MenuChoice
     else
         [[ -n $Reason ]] && Warn "$Reason A decrypted copy is not possible."
-        if [[ $Mode == repair ]]; then Info "Repair mode makes the encrypted bit-exact image."; fi
-        AskYesNo "Make the encrypted bit-exact image (ddrescue)? It stays encrypted and needs a key entry for playback." || return 1
+        if [[ $Mode == repair ]]; then Info "The rescue copy makes an encrypted image."; fi
+        AskYesNo "Make an encrypted image copy? It stays encrypted and needs a key entry for playback." || return 1
         Choice=1
     fi
     Header
     if (( Choice == 0 || Choice == 2 )); then
         EnsureTools bluraybackup lib:libaacs lib:libbluray || return 1
-        Info "Copying the whole disc with bluraybackup..."
-        Info "BD+ discs also need libbdplus. If the copy fails, the encrypted image is the fallback."
-        BdCopy "$DiscDevice" "$Db" "$Log" || Rc=$?
+        Info "Copying the whole disc (decrypted)..."
+        BdCopy "$DiscDevice" "$Db" "$ArchiveLog" || Rc=$?
         if (( Rc != 0 )); then
             if (( Rc == 124 )); then
-                Fail "bluraybackup made no progress for $StallMinutes minutes and was stopped."
+                Warn "The disc stopped responding (no progress for $StallMinutes minutes)."
             else
-                Fail "bluraybackup reported $(CountErrors "$Log") error(s) (exit code $Rc)."
+                Warn "The decrypted copy did not work."
             fi
-            Info "Switching to ddrescue: the disc is imaged first, then bluraybackup runs on the image."
+            Info "Trying the rescue method: the disc is read into an image first, then the copy is made from the image."
             CheckSpace "$DiscDevice" || return 1
             if ImageDisc "$DiscDevice" "$ArchiveTarget"; then ImageDone=1; fi
             if [[ -s $Iso ]]; then
                 for Part in BDMV CERTIFICATE; do [[ -d $ArchiveTarget/$Part ]] && mv "$ArchiveTarget/$Part" "$ArchiveTarget/partial-$Part"; done
                 Rc=0
-                BdCopy "$Iso" "$Db" "$Log" || Rc=$?
+                BdCopy "$Iso" "$Db" "$ArchiveLog" || Rc=$?
                 if (( Rc == 0 )); then
                     rm -rf "$ArchiveTarget"/partial-BDMV "$ArchiveTarget"/partial-CERTIFICATE
-                    (( Choice == 0 && ImageDone )) && { rm -f "$Iso" "$ArchiveTarget/disc.map"; Info "Temporary image removed."; }
+                    (( Choice == 0 && ImageDone )) && rm -f "$Iso" "$ArchiveTarget/disc.map"
                 else
-                    Warn "bluraybackup could not decrypt from the image either."
+                    Warn "The decrypted copy is not possible from the image either."
                     if (( ImageDone )); then
-                        Warn "The encrypted bit-exact image is complete and kept: $Iso"
+                        Warn "The encrypted image is complete and was kept: $Iso"
                         Rc=0
                     else
-                        Warn "The image is incomplete and kept: $Iso"
+                        Warn "The image is incomplete and was kept: $Iso"
                         Rc=1
                     fi
                 fi
@@ -1262,43 +1403,47 @@ ArchiveBluray() {
 }
 
 ArchiveAudioCd() {
-    local Type=$1 Rc=0 Choice Log="$ArchiveDir/.$DiscName.cd.log" Errors
+    local Type=$1 Rc=0 Choice Errors TrackRc=0
     MenuStart=0
+    MenuHelp=("One exact copy of the whole disc (disc.bin and disc.toc). Best for archiving; it can be burned back or converted later." \
+              "One WAV file per track. Ready to listen to or to convert to FLAC or MP3." \
+              "Makes both.")
     Menu "Audio CD" \
-        "Exact image (cdrdao: disc.bin + disc.toc)" \
-        "WAV tracks (cdparanoia)" \
+        "Exact image" \
+        "WAV tracks" \
         "Both" || return 1
     Choice=$MenuChoice
     mkdir -p "$ArchiveTarget"
     Header
+    WatchTotal=0
     if (( Choice == 0 || Choice == 2 )); then
         EnsureTools cdrdao || return 1
-        Info "Reading the exact image with cdrdao..."
-        : > "$Log"; Rc=0
-        RunWatched "$ArchiveTarget" "$Log" FixRun "$DiscDevice" env LC_ALL=C cdrdao read-cd --read-raw \
+        WatchLabel="Reading the exact image"
+        RunWatched "$ArchiveTarget" "$ArchiveLog" FixRun "$DiscDevice" env LC_ALL=C cdrdao read-cd --read-raw \
             --datafile "$ArchiveTarget/disc.bin" --device "$DiscDevice" "$ArchiveTarget/disc.toc" || Rc=$?
-        Errors=$(CountErrors "$Log")
+        Errors=$(CountErrors "$StepLog")
         if (( Rc != 0 || Errors > 0 )); then
-            if (( Rc == 124 )); then Fail "cdrdao made no progress for $StallMinutes minutes and was stopped."
-            else Fail "cdrdao reported $Errors error(s) (exit code $Rc)."; fi
-            Info "ddrescue cannot read audio CDs (they have no data track). Retrying with the paranoia mode of cdrdao, which re-reads bad spots."
+            if (( Rc == 124 )); then Warn "The disc stopped responding (no progress for $StallMinutes minutes)."
+            else Warn "The disc has read errors."; fi
+            Info "Trying again with careful re-reading of bad spots."
             rm -f "$ArchiveTarget/disc.bin" "$ArchiveTarget/disc.toc"
-            : > "$Log"; Rc=0
-            RunWatched "$ArchiveTarget" "$Log" FixRun "$DiscDevice" env LC_ALL=C cdrdao read-cd --read-raw --paranoia-mode 3 \
+            Rc=0
+            WatchLabel="Reading the exact image (careful)"
+            RunWatched "$ArchiveTarget" "$ArchiveLog" FixRun "$DiscDevice" env LC_ALL=C cdrdao read-cd --read-raw --paranoia-mode 3 \
                 --datafile "$ArchiveTarget/disc.bin" --device "$DiscDevice" "$ArchiveTarget/disc.toc" || Rc=$?
         fi
     fi
     if (( Choice == 1 || Choice == 2 )); then
         EnsureTools cdparanoia || return 1
-        Info "Reading the tracks with cdparanoia..."
-        : > "$Log"; local TrackRc=0
-        (cd "$ArchiveTarget" && RunWatched "$ArchiveTarget" "$Log" FixRun "$DiscDevice" env LC_ALL=C cdparanoia -B -d "$DiscDevice") || TrackRc=$?
+        WatchLabel="Reading the tracks"
+        RunWatched "$ArchiveTarget/track01.cdda.wav" "$ArchiveLog" FixRun "$DiscDevice" env -C "$ArchiveTarget" LC_ALL=C cdparanoia -B -d "$DiscDevice" || TrackRc=$?
         if (( TrackRc != 0 )); then
-            if (( TrackRc == 124 )); then Fail "cdparanoia made no progress for $StallMinutes minutes and was stopped."
-            else Fail "cdparanoia reported an error (exit code $TrackRc)."; fi
-            Info "Retrying with strict mode (never accept a skipped sample, up to 30 re-reads)."
-            : > "$Log"; TrackRc=0
-            (cd "$ArchiveTarget" && RunWatched "$ArchiveTarget" "$Log" FixRun "$DiscDevice" env LC_ALL=C cdparanoia -B -z=30 -d "$DiscDevice") || TrackRc=$?
+            if (( TrackRc == 124 )); then Warn "The disc stopped responding (no progress for $StallMinutes minutes)."
+            else Warn "The disc has read errors."; fi
+            Info "Trying again in strict mode (up to 30 re-reads per spot)."
+            TrackRc=0
+            WatchLabel="Reading the tracks (strict)"
+            RunWatched "$ArchiveTarget/track01.cdda.wav" "$ArchiveLog" FixRun "$DiscDevice" env -C "$ArchiveTarget" LC_ALL=C cdparanoia -B -z=30 -d "$DiscDevice" || TrackRc=$?
             (( TrackRc == 0 )) || Rc=$TrackRc
         fi
     fi
@@ -1323,13 +1468,14 @@ DescribeDisc() {
 }
 
 # RunArchive <auto|repair>
+# RunArchive <auto|repair>
 RunArchive() {
-    local Mode=$1 Type Content="" Status=0
+    local Mode=$1 Type Content="" Status=0 Started Reason
     EnvScope=archive
-    EnsureEnv archive || { Fail "Required parts are still missing. Use 'Check environment' for details."; Pause; return 1; }
+    EnsureEnv archive || { Fail "Some required parts are still missing. Use 'Check environment' for details."; Pause; return 1; }
     SelectDrive || return 1
     Header
-    Info "Looking at the disc in $DiscDevice (this can take a few seconds)..."
+    Info "Looking at the disc (this can take a few seconds)..."
     if [[ -b $DiscDevice ]]; then
         Type=$(DiscType "$DiscDevice")
         if [[ $Type == dvd || $Type == bd ]]; then Content=$(DiscContent "$DiscDevice"); fi
@@ -1345,8 +1491,14 @@ RunArchive() {
     Info "Detected: $(DescribeDisc "$Type" "$Content")"
     AskDiscName "$DiscDevice" || return 1
     AskArchiveFolder || return 1
+    ArchiveLog="$ArchiveDir/$DiscName.log"
+    {
+        printf 'Archive of %s (%s), mode %s, %s\n' "$DiscDevice" "$(DescribeDisc "$Type" "$Content")" "$Mode" "$(date '+%F %T')"
+        printf 'Target: %s\n' "$ArchiveTarget"
+    } > "$ArchiveLog"
+    [[ $DiskFixLoaded == true ]] && { EnsureFix || true; }
     Header
-    FixUsedRoot=0
+    Started=$SECONDS
     case $Type:$Content in
         dvd:dvd-video)
             if [[ $Mode == repair ]]; then ArchiveDvdFromImage || Status=$?; else ArchiveDvdPlain || Status=$?; fi ;;
@@ -1355,16 +1507,21 @@ RunArchive() {
         cd-audio:*|cd-mixed:*)
             ArchiveAudioCd "$Type" || Status=$? ;;
         *)
-            CheckSpace "$DiscDevice" && { ImageDisc "$DiscDevice" "$ArchiveTarget" || Status=$?; } || Status=1 ;;
+            if CheckSpace "$DiscDevice"; then ImageDisc "$DiscDevice" "$ArchiveTarget" || Status=$?; else Status=1; fi ;;
     esac
-    if (( FixUsedRoot )) && [[ -d $ArchiveTarget ]]; then
+    # a drive that only root can read leaves files that belong to root
+    if [[ -d $ArchiveTarget && -n $(find "$ArchiveTarget" ! -user "$(id -un)" -print -quit 2>/dev/null) ]]; then
         "${SudoCmd[@]}" chown -R "$(id -un):" "$ArchiveTarget" 2>/dev/null
     fi
+    Header
     if (( Status != 0 )); then
-        Fail "The archive job reported an error (exit code $Status)."
+        Reason=$(LastError "$ArchiveLog")
+        Bad "The copy did not finish.${Reason:+ ($Reason)}"
+        printf '     Details: %s\n' "$ArchiveLog"
         Pause; return 1
     fi
-    Info "Archive finished: $ArchiveTarget"
+    Good "Archive finished: $ArchiveTarget"
+    printf '     %s, %s\n     Log: %s\n' "$(FmtSize "$(PathSize "$ArchiveTarget")")" "$(FmtTime $(( SECONDS - Started )))" "$ArchiveLog"
     if [[ -d $ArchiveTarget/VIDEO_TS ]]; then SetConfig LastInput "$ArchiveTarget"; fi
     if [[ -b $DiscDevice ]] && AskYesNo "Eject the disc?"; then eject "$DiscDevice" 2>/dev/null; fi
     if [[ -d $ArchiveTarget/VIDEO_TS ]] && AskYesNo "Restore this archive now? (the path is prefilled)" no; then
@@ -1375,17 +1532,14 @@ RunArchive() {
 ArchiveMenu() {
     while true; do
         MenuStart=0
-        Menu "Archive - copy a disc to your disk. The disc type is detected automatically." \
-            "Archive              (DVD: dvdbackup -M, Blu-ray: bluraybackup or image, CD: cdrdao/cdparanoia, data: image)" \
-            "Repair & Archive     (damaged or hanging discs: ddrescue image first, then dvdbackup)" \
-            "Preview disc         (still frames from every title of a DVD)" || return 0
+        MenuHelp=("Copies the disc as it is: video DVDs, Blu-rays, audio CDs and data discs. The disc type is detected automatically. If the disc turns out to have read errors, the rescue method is tried automatically." \
+                  "Reads the whole disc into an image first and retries unreadable spots several times, then builds the copy from the image. Much slower. Use it for scratched discs, or when the normal copy stops or reports errors.")
+        Menu "Archive - copy a disc to your computer" \
+            "Archive       - copy the disc" \
+            "Rescue copy   - for scratched or hanging discs" || return 0
         case $MenuChoice in
             0) RunArchive auto ;;
             1) RunArchive repair ;;
-            2) EnvScope=archive
-               EnsureEnv archive || { Fail "Required parts are still missing."; Pause; continue; }
-               EnsureTools mpv || continue
-               SelectDrive && PreviewDisc "$DiscDevice" ;;
         esac
     done
 }
@@ -1394,36 +1548,94 @@ ArchiveMenu() {
 # Restore
 # ------------------------------------------------------------
 
+# TitleSeconds <title number>  -> length of the title in seconds (from the title list of the disc)
+TitleSeconds() {
+    local I
+    for I in "${!TitleIxList[@]}"; do
+        if [[ ${TitleIxList[$I]} == "$1" && ${TitleLabelList[$I]} =~ ([0-9]+):([0-9]{2}) ]]; then
+            echo $(( 10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]} ))
+            return
+        fi
+    done
+    echo 0
+}
+
+# ReadProgress <ffmpeg progress file> <total seconds>
+# Fills ProgPct, ProgFps, ProgSpeed, ProgEta (seconds left) and ProgSec (seconds done).
+ReadProgress() {
+    read -r ProgPct ProgFps ProgSpeed ProgEta ProgSec < <(tail -n 14 "$1" 2>/dev/null | awk -F= -v D="$2" '
+        /^out_time_us=/ { t = $2 + 0 }
+        /^fps=/         { f = $2 + 0 }
+        /^speed=/       { s = $2 + 0 }
+        END { t /= 1000000; p = (D > 0) ? t * 100 / D : 0; if (p > 100) p = 100
+              e = (s > 0 && D > t) ? (D - t) / s : 0
+              printf "%d %.1f %.2f %d %.1f\n", p, f, s, e, t }')
+    ProgPct=${ProgPct:-0}; ProgFps=${ProgFps:-0}; ProgSpeed=${ProgSpeed:-0}; ProgEta=${ProgEta:-0}; ProgSec=${ProgSec:-0}
+}
+
+# RunStep <label> <ffmpeg progress file or -> <total seconds or 0> <command...>
+# Runs the command in the background with all its output going to RestoreLog, and shows one line:
+# a bar when the progress file and the total are known, otherwise a spinner with the elapsed time
+# (and the size of StepSizePath, if set).
+RunStep() {
+    local Label=$1 Prog=$2 Total=$3 Rc Start=$SECONDS Tick=0 Cols Wide Line Extra
+    shift 3
+    printf '\n--- %s: %s\n' "$(date '+%F %T')" "$Label" >> "$RestoreLog"
+    "$@" >> "$RestoreLog" 2>&1 </dev/null &
+    BgPid=$!
+    TtyQuiet
+    while kill -0 "$BgPid" 2>/dev/null; do
+        Tick=$(( Tick + 1 )); Cols=$(TermCols); Extra=""
+        if [[ $Prog != - ]] && (( Total > 0 )); then
+            ReadProgress "$Prog" "$Total"
+            Wide=$(( Cols - ${#Label} - 34 )); (( Wide > 30 )) && Wide=30; (( Wide < 8 )) && Wide=8
+            printf -v Line '  %s  [%s] %3d%%' "$Label" "$(Bar "$ProgPct" "$Wide")" "$ProgPct"
+            (( ProgEta > 0 )) && Line+="   $(FmtTime "$ProgEta") left"
+        else
+            [[ -n $StepSizePath ]] && Extra="  $(FmtSize "$(PathSize "$StepSizePath")")"
+            printf -v Line '  %s %s%s  %s' "${Spin[Tick % ${#Spin[@]}]}" "$Label" "$Extra" "$(FmtTime $(( SECONDS - Start )))"
+        fi
+        printf '\r\e[K%s' "${Line:0:Cols-1}"
+        sleep 0.5
+    done
+    wait "$BgPid"; Rc=$?
+    BgPid=""
+    printf '\r\e[K'; TtyBack
+    return $Rc
+}
+
 # Read one title losslessly (chapters, audio tracks and subtitles are kept)
 ExtractTitle() {
-    local Src=$1 Ix=$2 Dst=$3 Meta="$WorkDir/chapters_$2.txt" Raw="$WorkDir/raw_$2.vob" Log="$WorkDir/mpv.log" Scheme
-    "$PyBin" "$HelperFile" chapters "$WorkDir/titles.json" "$Ix" "$Meta"
+    local Src=$1 Ix=$2 Dst=$3 Meta="$WorkDir/chapters_$2.txt" Raw="$WorkDir/raw_$2.vob" Prog="$WorkDir/extract_$2.prog" Scheme Len Label
+    Len=$(TitleSeconds "$Ix"); Label="Title $Ix: reading from the disc"
+    "$PyBin" "$HelperFile" chapters "$WorkDir/titles.json" "$Ix" "$Meta" 2>>"$RestoreLog"
     if [[ $HaveDvdvideo == true ]]; then
-        if ffmpeg -nostdin -hide_banner -v error -stats -y -f dvdvideo -title "$Ix" -i "$Src" \
-               -f ffmetadata -i "$Meta" -map 0:v:0 -map '0:a?' -map '0:s?' -map_chapters 1 -c copy "$Dst" && [[ -s $Dst ]]; then
+        : > "$Prog"
+        if RunStep "$Label" "$Prog" "$Len" ffmpeg -nostdin -hide_banner -v error -nostats -progress "$Prog" -stats_period 1 -y \
+               -f dvdvideo -title "$Ix" -i "$Src" -f ffmetadata -i "$Meta" \
+               -map 0:v:0 -map '0:a?' -map '0:s?' -map_chapters 1 -c copy "$Dst" && [[ -s $Dst ]]; then
             return 0
         fi
-        Warn "ffmpeg could not read title $Ix."
+        printf 'ffmpeg could not read title %s, trying the other reader\n' "$Ix" >> "$RestoreLog"
     fi
     if HasCmd mpv; then
         rm -f "$Raw"
         for Scheme in dvd dvdnav; do
-            mpv --no-config --really-quiet --no-input-terminal --dvd-device="$Src" "$Scheme://$Ix" \
-                --stream-dump="$Raw" </dev/null >>"$Log" 2>&1
+            StepSizePath=$Raw
+            RunStep "$Label" - 0 mpv --no-config --msg-level=all=v --no-input-terminal --dvd-device="$Src" "$Scheme://$Ix" --stream-dump="$Raw"
+            StepSizePath=""
             [[ -s $Raw ]] && break
         done
-        if [[ ! -s $Raw ]]; then
-            Fail "mpv could not read title $Ix. Last messages:"
-            tail -n 3 "$Log" 2>/dev/null
-            return 1
-        fi
-        ffmpeg -nostdin -hide_banner -v error -stats -y -fflags +genpts -probesize 200M -analyzeduration 200M \
-            -i "$Raw" -f ffmetadata -i "$Meta" -map 0:v:0 -map '0:a?' -map '0:s?' -map_chapters 1 -c copy "$Dst"
+        [[ -s $Raw ]] || return 1
+        : > "$Prog"
+        RunStep "Title $Ix: packing" "$Prog" "$Len" ffmpeg -nostdin -hide_banner -v error -nostats -progress "$Prog" -stats_period 1 -y \
+            -fflags +genpts -probesize 200M -analyzeduration 200M -i "$Raw" -f ffmetadata -i "$Meta" \
+            -map 0:v:0 -map '0:a?' -map '0:s?' -map_chapters 1 -c copy "$Dst"
         rm -f "$Raw"
         [[ -s $Dst ]]
         return
     fi
-    Fail "Cannot read the titles: ffmpeg 7.1+ with libdvdnav or mpv is needed."
+    printf 'Cannot read the titles: ffmpeg 7.1+ with libdvdnav or mpv is needed.\n' >> "$RestoreLog"
     return 1
 }
 
@@ -1462,36 +1674,126 @@ OutputFps() {
 }
 
 # Run the AI audio tool on every mono or stereo track. Fills AiAudioFiles (track number -> file).
+# One track through the AI audio tool: AiAudioOne <source> <track> <wav in> <output folder>
+AiAudioOne() {
+    ffmpeg -nostdin -v error -y -i "$1" -map "0:a:$2" -ar 48000 -c:a pcm_s16le "$3" || return 1
+    case $AiAudio in
+        denoise)  "$AudioAiEnv/bin/deepFilter" "$3" -o "$4" ;;
+        superres) "$AudioAiEnv/bin/python3" -m audiosr -i "$3" -s "$4" --device auto ;;
+    esac
+}
+
+# Run the AI audio tool on every mono or stereo track. Fills AiAudioFiles (track number -> file).
 AiAudioProcess() {
     local Src=$1 K Channels In OutDir Result
     AiAudioFiles=()
     for (( K = 0; K < AudioCount; K++ )); do
-        Channels=$(ffprobe -v error -select_streams "a:$K" -show_entries stream=channels -of csv=p=0 "$Src")
+        Channels=$(ffprobe -v error -select_streams "a:$K" -show_entries stream=channels -of csv=p=0 "$Src" 2>>"$RestoreLog")
         if (( ${Channels:-2} > 2 )); then
-            Warn "Audio track $(( K + 1 )): surround is left untouched (the AI tools handle mono and stereo)."
+            printf 'Audio track %s: surround is left untouched (the AI tools handle mono and stereo)\n' "$(( K + 1 ))" >> "$RestoreLog"
             continue
         fi
         In="$WorkDir/ai_in_$K.wav"; OutDir="$WorkDir/ai_out_$K"
         mkdir -p "$OutDir"
-        Info "Audio track $(( K + 1 )): AI processing ($AiAudio), this can take long..."
-        ffmpeg -nostdin -v error -y -i "$Src" -map "0:a:$K" -ar 48000 -c:a pcm_s16le "$In" || continue
-        case $AiAudio in
-            denoise)  "$AudioAiEnv/bin/deepFilter" "$In" -o "$OutDir" >/dev/null 2>&1 ;;
-            superres) "$AudioAiEnv/bin/python3" -m audiosr -i "$In" -s "$OutDir" --device auto >/dev/null 2>&1 ;;
-        esac
+        RunStep "Audio track $(( K + 1 )): AI processing (can take long)" - 0 AiAudioOne "$Src" "$K" "$In" "$OutDir"
         Result=$(find "$OutDir" -name '*.wav' -type f | head -1)
-        if [[ -n $Result ]]; then AiAudioFiles[K]=$Result; else Warn "Audio track $(( K + 1 )): AI processing failed, the original is kept."; fi
+        if [[ -n $Result ]]; then AiAudioFiles[K]=$Result; else printf 'Audio track %s: AI processing failed, the original is kept\n' "$(( K + 1 ))" >> "$RestoreLog"; fi
     done
 }
 
+# AudioAnalyse <source> <output file>  -> one filter chain (or COPY) per audio track
+AudioAnalyse() {
+    "$PyBin" "$HelperFile" audio "$1" --rumble "$RumbleHz" --nr-medium "$NoiseMedium" --nr-strong "$NoiseStrong" > "$2"
+}
+
+# The live view. While a title is encoded, the encoder also writes one small picture of the restored
+# video every LiveStep seconds of video time. Every LiveInterval seconds the newest finished one is put
+# next to the original picture from the same moment and drawn in the terminal with chafa.
+
+# LiveShot  -> builds LiveDir/side.png (original left, restored right), prints the video time; 1 = nothing yet
+LiveShot() {
+    local Files=() After N T Old Cw Ch
+    mapfile -t Files < <(ls -1 "$LiveDir"/after_*.png 2>/dev/null | sort)
+    (( ${#Files[@]} >= 2 )) || return 1
+    After=${Files[-2]}                              # the newest file may still be written
+    N=${After##*after_}; N=$(( 10#${N%.png} ))
+    T=$(( (N - 1) * LiveStep ))
+    for Old in "${Files[@]:0:${#Files[@]}-2}"; do rm -f "$Old"; done
+    Cw=$(( SrcWidth - CropLeft - CropRight )); Ch=$(( SrcHeight - CropTop - CropBottom ))
+    ffmpeg -nostdin -v error -y -ss "$T" -i "$LiveSrc" -an -sn -frames:v 1 \
+        -vf "crop=$Cw:$Ch:$CropLeft:$CropTop,scale=$LiveW:$LiveH:flags=bicubic:in_color_matrix=bt601,format=rgb24" \
+        "$LiveDir/before.png" 2>>"$RestoreLog" || return 1
+    ffmpeg -nostdin -v error -y -i "$LiveDir/before.png" -i "$After" \
+        -filter_complex "[0]pad=iw+8:ih:0:0:color=black[a];[a][1]hstack" "$LiveDir/side.png" 2>>"$RestoreLog" || return 1
+    echo "$T"
+}
+
+# MonitorEncode <title> <position> <count> <disc name>
+# Draws the live screen while the background job (BgPid) runs.
+MonitorEncode() {
+    local Ix=$1 Pos=$2 Count=$3 Name=$4 Cols Rows ImgRow=7 ImgRows=0 ProgRow Started=$SECONDS Last=-1000 Wide Line Tz Shot Left Fps Speed
+    Cols=$(TermCols); Rows=$(TermRows)
+    if [[ $LiveOn == true ]]; then
+        ImgRows=$(( Rows - 14 )); (( ImgRows > 24 )) && ImgRows=24
+        if (( ImgRows < 6 )); then LiveOn=false; ImgRows=0; fi
+    fi
+    ProgRow=$ImgRow
+    (( ImgRows > 0 )) && ProgRow=$(( ImgRow + ImgRows + 2 ))
+    Tz="original size"; [[ $Upscale == true ]] && Tz="${OutWidth}x${OutHeight}"
+    TtyQuiet
+    Header
+    printf 'Restoring: %s\n' "${Name:0:Cols-12}"
+    printf 'Title %s (%s of %s)   fields: %s   size: %s\n' "$Ix" "$Pos" "$Count" "$FieldMode" "$Tz"
+    if (( ImgRows > 0 )); then
+        printf '\e[%d;1H%s  The preview appears in a few seconds...%s' "$ImgRow" "$Dim" "$Reset"
+    fi
+    while kill -0 "$BgPid" 2>/dev/null; do
+        ReadProgress "$LiveProg" "$LiveTotal"
+        if [[ $LiveOn == true ]] && (( SECONDS - Last >= LiveInterval )); then
+            Last=$SECONDS
+            if Shot=$(LiveShot); then
+                printf '\e[%d;1H\e[J' "$ImgRow"
+                chafa --size="${Cols}x${ImgRows}" "$LiveDir/side.png" 2>/dev/null
+                printf '\e[%d;1H%s  Left: original   Right: restored   (picture at %s)%s' "$(( ImgRow + ImgRows ))" "$Dim" "$(FmtTime "$Shot")" "$Reset"
+            fi
+        fi
+        Wide=$(( Cols - 12 )); (( Wide > 50 )) && Wide=50; (( Wide < 10 )) && Wide=10
+        if [[ $ProgSpeed != 0.00 ]]; then
+            Fps="$ProgFps fps"; Speed="${ProgSpeed}x"
+            Left="about $(FmtTime "$ProgEta") left"
+        else
+            Fps="starting..."; Speed=""; Left=""
+        fi
+        printf -v Line '  [%s] %3d%%' "$(Bar "$ProgPct" "$Wide")" "$ProgPct"
+        printf '\e[%d;1H\e[K%s' "$ProgRow" "${Line:0:Cols-1}"
+        printf -v Line '  %s   %s   elapsed %s   %s' "$Fps" "$Speed" "$(FmtTime $(( SECONDS - Started )))" "$Left"
+        printf '\e[%d;1H\e[K%s' "$(( ProgRow + 1 ))" "${Line:0:Cols-1}"
+        printf '\e[%d;1H\e[K%s  Ctrl+C stops the job. Details: %s%s' "$(( ProgRow + 3 ))" "$Dim" "${RestoreLog##*/}" "$Reset"
+        sleep 1
+    done
+    TtyBack
+}
+
+# EncodePipeline: VapourSynth -> ffmpeg. Uses the variables of EncodeEpisode (it is started from there).
+EncodePipeline() {
+    "$PyBin" "$Vpy" 2>>"$RestoreLog" |
+        ffmpeg -nostdin -hide_banner -v error -nostats -progress "$Prog" -stats_period 1 -y "${OffsetArgs[@]}" \
+            -f yuv4mpegpipe -i - -i "$Src" "${AiInputs[@]}" \
+            -map 0:v:0 "${MapArgs[@]}" "${VideoArgs[@]}" "${FilterArgs[@]}" "${ColorArgs[@]}" "${ExtraArgs[@]}" "$Part" \
+            "${LiveArgs[@]}" 2>>"$RestoreLog"
+}
+
+# EncodeEpisode <title> <source> <result file> <position> <count> <disc name>
 EncodeEpisode() {
-    local Ix=$1 Src=$2 Final=$3 Vpy="$WorkDir/T$1.vpy" Job="$WorkDir/T$1.json"
-    local VideoArgs=() FilterArgs=() OffsetArgs=() RangeArgs=() ColorArgs=() MapArgs=() ExtraArgs=()
+    local Ix=$1 Src=$2 Final=$3 Pos=${4:-1} Count=${5:-1} Name=${6:-} Vpy="$WorkDir/T$1.vpy" Job="$WorkDir/T$1.json"
+    local VideoArgs=() FilterArgs=() OffsetArgs=() ColorArgs=() MapArgs=() ExtraArgs=() LiveArgs=()
     local AudioMaps=() AudioCodecs=() AiInputs=() J=0 InIdx=2 Chains=()
-    local K Start End Rate Order Tz
-    local RumbleFilter="" Enhance=""
+    local K Order Tz Part Prog="$WorkDir/encode_$1.prog" Rc=0 LiveMatrix OutDur
+    local RumbleFilter=""
+    Part="${Final%.*}.part.${Final##*.}"
+    EncodeNote=""
     WriteJob "$Src" "$Job"
-    "$PyBin" "$HelperFile" vpy "$Job" "$Vpy"
+    "$PyBin" "$HelperFile" vpy "$Job" "$Vpy" 2>>"$RestoreLog" || return 1
 
     case $Codec in
         x265) VideoArgs=(-c:v libx265 -preset "$Preset" -crf "$Crf" -pix_fmt yuv420p10le
@@ -1511,18 +1813,13 @@ EncodeEpisode() {
     fi
     [[ $ColorTags == off ]] && ColorArgs=()
     (( RumbleHz > 0 )) && RumbleFilter="highpass=f=$RumbleHz,"
-    [[ $AudioMode == copy ]] && ActiveEnhance="off" || ActiveEnhance=$AudioEnhance
-    case $ActiveEnhance in
-        light)  Enhance="aexciter=amount=1:drive=4:freq=6000:ceil=12000," ;;
-        medium) Enhance="aexciter=amount=2:drive=6:freq=5000:ceil=14000,crystalizer=i=1.5," ;;
-    esac
     AiAudioFiles=(); AiInputs=()
-    if [[ $TestClip != true ]] && (( AudioCount > 0 )); then
+    if (( AudioCount > 0 )); then
         if [[ $AiTools == true && $AiAudio != off ]]; then AiAudioProcess "$Src"; fi
         if [[ $AudioMode == auto ]]; then
-            Info "Title $Ix: analysing the audio tracks..."
-            mapfile -t Chains < <("$PyBin" "$HelperFile" audio "$Src" --rumble "$RumbleHz" \
-                --nr-medium "$NoiseMedium" --nr-strong "$NoiseStrong")
+            RunStep "Title $Ix: measuring the audio" - 0 AudioAnalyse "$Src" "$WorkDir/audio_$Ix.chains" ||
+                printf 'The audio analysis failed, the tracks are copied\n' >> "$RestoreLog"
+            mapfile -t Chains < "$WorkDir/audio_$Ix.chains" 2>/dev/null
         fi
         for (( K = 0; K < AudioCount; K++ )); do
             if [[ -n ${AiAudioFiles[$K]:-} ]]; then
@@ -1530,20 +1827,17 @@ EncodeEpisode() {
                 AudioMaps+=(-map "$InIdx:a:0")
                 InIdx=$(( InIdx + 1 ))
                 AudioCodecs+=("-c:a:$J" flac "-compression_level:a:$J" 8 "-sample_fmt:a:$J" s32)
-                [[ -n $Enhance ]] && AudioCodecs+=("-filter:a:$J" "${Enhance%,}")
             else
                 AudioMaps+=(-map "1:a:$K")
                 case $AudioMode in
                     copy)     AudioCodecs+=("-c:a:$J" copy) ;;
                     clean)    AudioCodecs+=("-c:a:$J" flac "-compression_level:a:$J" 8 "-sample_fmt:a:$J" s32
-                                            "-filter:a:$J" "$Enhance${RumbleFilter}afftdn=nr=6:nf=-45") ;;
+                                            "-filter:a:$J" "${RumbleFilter}afftdn=nr=6:nf=-45") ;;
                     auto)
-                        if [[ ${Chains[$K]:-COPY} == COPY && -z $Enhance ]]; then
+                        if [[ ${Chains[$K]:-COPY} == COPY ]]; then
                             AudioCodecs+=("-c:a:$J" copy)
-                        elif [[ ${Chains[$K]:-COPY} == COPY ]]; then
-                            AudioCodecs+=("-c:a:$J" flac "-compression_level:a:$J" 8 "-sample_fmt:a:$J" s32 "-filter:a:$J" "${Enhance%,}")
                         else
-                            AudioCodecs+=("-c:a:$J" flac "-compression_level:a:$J" 8 "-sample_fmt:a:$J" s32 "-filter:a:$J" "$Enhance${Chains[$K]}")
+                            AudioCodecs+=("-c:a:$J" flac "-compression_level:a:$J" 8 "-sample_fmt:a:$J" s32 "-filter:a:$J" "${Chains[$K]}")
                         fi ;;
                 esac
             fi
@@ -1557,75 +1851,104 @@ EncodeEpisode() {
     else
         MapArgs=("${AudioMaps[@]}" -map '1:s?' -map_chapters 1 "${AudioCodecs[@]}" -c:s copy)
     fi
-    if [[ $TestClip == true ]]; then
-        Rate=$(OutputFps)
-        Start=$(awk -v D="$Duration" -v P="$TestStartPercent" -v R="$Rate" 'BEGIN { printf "%d", D * P / 100 * R }')
-        End=$(awk -v D="$Duration" -v S="$Start" -v R="$Rate" -v L="$TestSeconds" 'BEGIN { if (L > D * 0.4) L = D * 0.4; printf "%d", S + L * R - 1 }')
-        RangeArgs=(-s "$Start" -e "$End")
-        MapArgs=(-an -sn -map_chapters -1)
-    fi
     Order="BFF"; [[ $Tff == true ]] && Order="TFF"
     Tz="original size"; [[ $Upscale == true ]] && Tz="${OutWidth}x${OutHeight}"
-    Info "Title $Ix: fields=$FieldMode ($Order), aspect=$Dar, crop L$CropLeft R$CropRight T$CropTop B$CropBottom, target $Tz"
-    if ! "$VspipeBin" -c y4m "${RangeArgs[@]}" "$Vpy" - |
-         ffmpeg -nostdin -hide_banner -v error -stats -y "${OffsetArgs[@]}" -f yuv4mpegpipe -i - -i "$Src" "${AiInputs[@]}" \
-             -map 0:v:0 "${MapArgs[@]}" "${VideoArgs[@]}" "${FilterArgs[@]}" "${ColorArgs[@]}" "${ExtraArgs[@]}" "$Final"; then
-        Fail "Encoding of title $Ix failed (see the VapourSynth message above, or use 'Check environment')."
+    printf 'Title %s: fields=%s (%s), aspect=%s, crop L%s R%s T%s B%s, target %s\n' "$Ix" "$FieldMode" "$Order" "$Dar" \
+        "$CropLeft" "$CropRight" "$CropTop" "$CropBottom" "$Tz" >> "$RestoreLog"
+
+    # live view: a second, small output of the same encoder (needs a terminal and chafa).
+    # "select" takes the exact frame every LiveStep seconds (the fps filter would pick a frame about a second late)
+    LiveOn=false
+    if (( LiveInterval > 0 )) && [[ -t 1 ]] && HasCmd chafa; then
+        LiveOn=true
+        LiveDir="$WorkDir/live_$Ix"; rm -rf "$LiveDir"; mkdir -p "$LiveDir"
+        LiveH=$(awk -v W="$LiveW" -v D="$Dar" 'BEGIN { h = int(W / D / 2 + 0.5) * 2; if (h < 2) h = 2; print h }')
+        LiveMatrix=bt601; [[ $Upscale == true ]] && LiveMatrix=bt709
+        LiveArgs=(-map 0:v:0 -an -sn -vf "select='isnan(prev_selected_t)+gte(t-prev_selected_t,$LiveStep)',scale=$LiveW:$LiveH:flags=bicubic:in_color_matrix=$LiveMatrix,format=rgb24"
+                  -fps_mode passthrough -c:v png -f image2 "$LiveDir/after_%06d.png")
+    fi
+    LiveSrc=$Src; LiveProg=$Prog; LiveTotal=$Duration
+    : > "$Prog"
+    rm -f "$Part"
+    Defer "rm -f $(printf '%q' "$Part")"
+
+    EncodePipeline &
+    BgPid=$!
+    if [[ -t 1 ]]; then MonitorEncode "$Ix" "$Pos" "$Count" "$Name"; fi
+    wait "$BgPid"; Rc=$?
+    BgPid=""
+    rm -rf "$LiveDir"
+    if (( Rc != 0 )) || [[ ! -s $Part ]]; then
+        rm -f "$Part"
+        printf 'Encoding of title %s failed (exit code %s)\n' "$Ix" "$Rc" >> "$RestoreLog"
         return 1
     fi
-    if [[ $TestClip != true ]]; then
-        local OutDur
-        OutDur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$Final" 2>/dev/null)
-        if awk -v A="$Duration" -v B="${OutDur:-0}" 'BEGIN { D = A - B; if (D < 0) D = -D; exit !(D > 1.5) }'; then
-            Warn "Duration differs (source ${Duration}s, result ${OutDur}s). Please check a few spots."
-        fi
+    mv -f "$Part" "$Final"
+    OutDur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$Final" 2>/dev/null)
+    if awk -v A="$Duration" -v B="${OutDur:-0}" 'BEGIN { D = A - B; if (D < 0) D = -D; exit !(D > 1.5) }'; then
+        EncodeNote="length differs: source $(FmtTime "$Duration"), result $(FmtTime "${OutDur:-0}")"
+        printf 'Title %s: %s\n' "$Ix" "$EncodeNote" >> "$RestoreLog"
     fi
-    Info "Finished: $Final"
+    return 0
+}
+
+# ProbeTitle <mkv> <title> <meta file>  (uses CropFlag of PrepareTitles)
+ProbeTitle() {
+    "$PyBin" "$HelperFile" probe "$1" --json "$WorkDir/titles.json" --ix "$2" --deint "$Deint" \
+        --height "$Height" "${CropFlag[@]}" > "$3"
 }
 
 # Probe (and extract) every selected title. Probing is repeated when a setting that
 # influences it has changed.
 PrepareTitles() {
-    local Src=$1 Ix Mkv Key CropFlag=() Ready=()
+    local Src=$1 Ix Mkv Key CropFlag=() Ready=() Shown=0
     Key="$Deint|$KeepBorders|$Height"
     [[ $KeepBorders == true ]] && CropFlag=(--no-crop)
     for Ix in "${SelectedTitles[@]}"; do
         Mkv="$WorkDir/T$Ix.src.mkv"
+        if [[ ! -s $Mkv ]] || [[ $Key != "$ProbeKey" || ! -s $WorkDir/T$Ix.meta ]]; then
+            if (( ! Shown )); then Header; printf 'Preparing the titles of %s\n\n' "$DiscShown"; Shown=1; fi
+        fi
         if [[ ! -s $Mkv ]]; then
-            Info "Title $Ix: reading from the disc (lossless)..."
             if ! ExtractTitle "$Src" "$Ix" "$Mkv"; then
-                Warn "Title $Ix could not be read and is skipped."
+                Bad "Title $Ix could not be read and is skipped."
                 rm -f "$Mkv"; FailedTitles+=("$Ix"); continue
             fi
         fi
         if [[ $Key != "$ProbeKey" || ! -s $WorkDir/T$Ix.meta ]]; then
-            Info "Title $Ix: analysing fields, borders and aspect ratio (about a minute)..."
-            if ! "$PyBin" "$HelperFile" probe "$Mkv" --json "$WorkDir/titles.json" --ix "$Ix" --deint "$Deint" \
-                    --height "$Height" "${CropFlag[@]}" > "$WorkDir/T$Ix.meta"; then
-                Warn "Title $Ix could not be analysed and is skipped."
+            if ! RunStep "Title $Ix: analysing fields, borders and aspect ratio" - 0 ProbeTitle "$Mkv" "$Ix" "$WorkDir/T$Ix.meta"; then
+                Bad "Title $Ix could not be analysed and is skipped."
                 rm -f "$WorkDir/T$Ix.meta"; FailedTitles+=("$Ix"); continue
             fi
         fi
+        (( Shown )) && Good "Title $Ix ready"
         Ready+=("$Ix")
     done
     SelectedTitles=("${Ready[@]}")
     ProbeKey=$Key
-    (( ${#SelectedTitles[@]} )) || { Fail "No title could be read."; return 1; }
+    if (( ${#SelectedTitles[@]} == 0 )); then Fail "No title could be read. Details: $RestoreLog"; return 1; fi
 }
 
-# Render one frame of a job with vspipe + ffmpeg: RenderFrame <job> <frame> <png>
+# Render one frame of a job (VapourSynth under Python) with ffmpeg: RenderFrame <job> <frame> <png>
+# Render one frame of a job (VapourSynth under Python) with ffmpeg: RenderFrame <job> <frame> <png>
 RenderFrame() {
     local Vpy="${1%.json}.vpy"
-    "$PyBin" "$HelperFile" vpy "$1" "$Vpy"
-    "$VspipeBin" -s "$2" -e "$2" -c y4m "$Vpy" - 2>/dev/null |
-        ffmpeg -nostdin -v error -y -f yuv4mpegpipe -i - -frames:v 1 "$3"
+    "$PyBin" "$HelperFile" vpy "$1" "$Vpy" 2>>"$RestoreLog"
+    env ARCHIVE_START="$2" ARCHIVE_END="$2" "$PyBin" "$Vpy" 2>>"$RestoreLog" |
+        ffmpeg -nostdin -v error -y -f yuv4mpegpipe -i - -frames:v 1 "$3" 2>>"$RestoreLog"
 }
 
 # Preview frames of every selected title: one frame every PreviewInterval seconds,
 # before (fields and scaling only) next to after (all filters)
+# Preview frames of every selected title: one frame every PreviewInterval seconds,
+# before (fields and scaling only) next to after (all filters)
 MakePreview() {
-    local Dest=$1 Dir="$1/Preview" Ix Rate Times T K N Base Count
+    local Dest=$1 Dir="$1/Preview" Ix Rate Times T K N Base Done Total=0 Seen
+    EnsureTools chafa || { Warn "The preview is shown in the terminal and needs chafa."; Pause; return 1; }
+    rm -f "$Dir"/*_compare.png
     mkdir -p "$Dir"
+    Header
+    printf 'Making preview pictures. This takes a little while.\n\n'
     for Ix in "${SelectedTitles[@]}"; do
         # shellcheck disable=SC1090
         source "$WorkDir/T$Ix.meta"
@@ -1642,37 +1965,41 @@ MakePreview() {
         fi
         WriteJob "$WorkDir/T$Ix.src.mkv" "$WorkDir/P${Ix}_before.json" plain
         WriteJob "$WorkDir/T$Ix.src.mkv" "$WorkDir/P${Ix}_after.json"
-        Count=0
+        Done=0
         for T in "${Times[@]}"; do
+            Seen=$(( Done + 1 ))
+            printf '\r\e[K  Title %s: picture %s of %s...' "$Ix" "$Seen" "${#Times[@]}"
             N=$(awk -v T="$T" -v R="$Rate" 'BEGIN { printf "%d", T * R }')
             Base="$Dir/Title$(printf '%02d' "$Ix")_$(printf '%05d' "$T")s"
             RenderFrame "$WorkDir/P${Ix}_before.json" "$N" "$Base.before.png"
             RenderFrame "$WorkDir/P${Ix}_after.json" "$N" "$Base.after.png"
             if [[ -s $Base.before.png && -s $Base.after.png ]]; then
                 ffmpeg -nostdin -v error -y -i "$Base.before.png" -i "$Base.after.png" \
-                    -filter_complex "[0]scale=960:-2[a];[1]scale=960:-2[b];[a][b]hstack" "${Base}_compare.png"
+                    -filter_complex "[0]scale=960:-2[a];[1]scale=960:-2[b];[a][b]hstack" "${Base}_compare.png" 2>>"$RestoreLog"
                 rm -f "$Base.before.png" "$Base.after.png"
-                Count=$(( Count + 1 ))
-                Info "Title $Ix at ${T}s (left: before, right: after)"
-                ShowImage "${Base}_compare.png"
+                Done=$(( Done + 1 ))
             fi
         done
-        Info "Title $Ix: $Count preview frame(s) (left: before, right: after)"
+        Total=$(( Total + Done ))
     done
-    OpenFolder "$Dir"
-    Pause
+    printf '\r\e[K'
+    BrowsePreview "$Dir" '*_compare.png' "left: before, right: after"
 }
 
 ProcessDisc() {
-    local Src=$1 Name Dest Ix Final I Suffix
+    local Src=$1 Name Dest Ix Final I Pos Count T0 Size
     FailedTitles=()
     Name=$(SafeName "$Src")
+    DiscShown=$Name
     Dest="$OutputDir/$Name"
     WorkDir="$Dest/.work"
     mkdir -p "$WorkDir"
-    [[ $KeepTemp == true ]] || Defer "rm -rf '$WorkDir'"
+    [[ $KeepTemp == true ]] || Defer "rm -rf $(printf '%q' "$WorkDir")"
+    RestoreLog="$Dest/${Name}_restore.log"
+    { printf 'Restore of %s, %s\n' "$Src" "$(date '+%F %T')"; SettingsSummary; } > "$RestoreLog"
 
-    Info "Disc: $Name"
+    Header
+    Info "Reading the title list of $Name..."
     if ! ScanDisc "$Src"; then
         Fail "No titles found on this disc."; Pause; return 1
     fi
@@ -1686,14 +2013,16 @@ ProcessDisc() {
     (( ${#SelectedTitles[@]} )) || { Warn "Nothing selected."; Pause; return 1; }
 
     ProbeKey=""
-    mkdir -p "$Dest"
-    Suffix=""; [[ $TestClip == true ]] && Suffix="_TEST"
     while true; do
         PrepareTitles "$Src" || { Pause; return 1; }
         MenuStart=0
+        MenuHelp=("Starts the restoration of all selected titles. A progress bar and a live before/after picture are shown while it runs." \
+                  "Makes still pictures of the selected titles, original next to restored, so you can judge the settings before the long encode." \
+                  "Change the settings, then look at the preview again." \
+                  "Do not process this disc.")
         Menu "Disc: $Name  (${#SelectedTitles[@]} title(s) ready)\n\n$(SettingsSummary)" \
             "Encode now" \
-            "Preview frames (one frame every ${PreviewInterval}s, before and after)" \
+            "Preview pictures (original next to restored)" \
             "Change settings" \
             "Skip this disc" || return 0
         case $MenuChoice in
@@ -1703,20 +2032,29 @@ ProcessDisc() {
             3) return 0 ;;
         esac
     done
-    Header
+
+    RestoreSummary+=("$Name")
+    for Ix in "${FailedTitles[@]}"; do RestoreSummary+=("  $BadMark Title $Ix: could not be read or analysed"); done
+    Count=${#SelectedTitles[@]}; Pos=0
     for Ix in "${SelectedTitles[@]}"; do
+        Pos=$(( Pos + 1 ))
         # shellcheck disable=SC1090
         source "$WorkDir/T$Ix.meta"
-        Final="$Dest/${Name}_Title$(printf '%02d' "$Ix")$Suffix.$Container"
+        Final="$Dest/${Name}_Title$(printf '%02d' "$Ix").$Container"
         if [[ -s $Final && $Overwrite != true ]]; then
-            Info "Title $Ix: result already exists, skipped."; continue
+            RestoreSummary+=("  - Title $Ix: result already exists, skipped"); continue
         fi
-        EncodeEpisode "$Ix" "$WorkDir/T$Ix.src.mkv" "$Final" || FailedTitles+=("$Ix")
+        T0=$SECONDS
+        if EncodeEpisode "$Ix" "$WorkDir/T$Ix.src.mkv" "$Final" "$Pos" "$Count" "$Name"; then
+            Size=$(stat -c %s "$Final" 2>/dev/null)
+            RestoreSummary+=("  $OkMark Title $Ix: $(FmtSize "${Size:-0}") in $(FmtTime $(( SECONDS - T0 )))${EncodeNote:+   ($EncodeNote)}")
+        else
+            FailedTitles+=("$Ix")
+            Size=$(LastError "$RestoreLog")
+            RestoreSummary+=("  $BadMark Title $Ix: failed${Size:+ - $Size}")
+        fi
     done
-    if (( ${#FailedTitles[@]} )); then
-        Warn "These titles failed and were skipped: ${FailedTitles[*]}"
-        Pause
-    fi
+    RestoreSummary+=("  Log: $RestoreLog")
     [[ $KeepTemp == true ]] || rm -rf "$WorkDir"
 }
 
@@ -1762,10 +2100,16 @@ RunRestore() {
     SetConfig OutputDir "$OutputDir"
 
     MenuStart=0
-    local Items=("Use these settings" "Recommended defaults" "Customize" "Advanced settings"
+    local Items=("Use these settings" "Use the recommended settings" "Customize" "Advanced settings"
                  "AI tools: $([[ $AiTools == true ]] && echo on || echo off)  (switch)")
     [[ $AiTools == true ]] && Items+=("AI options")
-    Menu "Settings\n\n$(SettingsSummary)" "${Items[@]}" || return 1
+    MenuHelp=("Continue with the settings shown above." \
+              "Reset everything to the recommended values and continue." \
+              "Go through the picture, audio and video options one by one. Every option is explained." \
+              "Fine-tune single values (noise strength, audio filters, preview, container, ...)." \
+              "Switch the optional AI features on or off. They are off by default." \
+              "Choose the AI model and AI options.")
+    Menu "How should the discs be restored?\n\n$(SettingsSummary)" "${Items[@]}" || return 1
     case $MenuChoice in
         1) SetDefaultSettings ;;
         2) CustomizeSettings || return 1 ;;
@@ -1775,16 +2119,18 @@ RunRestore() {
     esac
     SaveSettings
 
-    Menu "Ready to restore ${#DiscPaths[@]} disc(s)\n\n$(SettingsSummary)\n\n  Output: $OutputDir" \
-        "Continue (you can preview before encoding)" \
-        "Continue with short test clips only (${TestSeconds}s per episode, no audio)" || return 1
-    TestClip=false
-    (( MenuChoice == 1 )) && TestClip=true
+    if (( LiveInterval > 0 )) && ! HasCmd chafa && [[ $ChafaAsked != true ]]; then
+        ChafaAsked=true
+        EnsureTools chafa || true
+    fi
 
     mkdir -p "$OutputDir"
-    Header
+    RestoreSummary=()
     for Source in "${DiscPaths[@]}"; do ProcessDisc "$Source"; done
-    Info "All done. Results are in: $OutputDir"
+    Header
+    printf 'Restore finished\n\n'
+    printf '%s\n' "${RestoreSummary[@]}"
+    printf '\n  Results: %s\n' "$OutputDir"
     Pause
 }
 
@@ -1794,12 +2140,16 @@ ToggleAi() {
 }
 
 EditSettings() {
-    local Items Pos=0
+    local Items Help Pos=0
     while true; do
         Items=("Customize" "Advanced settings" "AI tools: $([[ $AiTools == true ]] && echo on || echo off)  (switch)")
-        [[ $AiTools == true ]] && Items+=("AI options")
-        Items+=("Reset everything to the recommended defaults")
+        Help=("Go through the picture, audio and video options one by one. Every option is explained."
+              "Fine-tune single values (noise strength, audio filters, preview, container, ...)."
+              "Switch the optional AI features on or off. They are off by default.")
+        [[ $AiTools == true ]] && { Items+=("AI options"); Help+=("Choose the AI model and AI options."); }
+        Items+=("Reset everything to the recommended defaults"); Help+=("Back to the values the program recommends.")
         MenuStart=$Pos
+        MenuHelp=("${Help[@]}")
         Menu "Saved settings\n\n$(SettingsSummary)" "${Items[@]}" || return 0
         Pos=$MenuChoice
         case ${Items[$MenuChoice]} in
@@ -2481,7 +2831,13 @@ if Cfg.get("ai_interpolate"):
                                dither_type="error_diffusion")
 
 Clip = core.resize.Point(Clip, format=vs.YUV420P10, dither_type="error_diffusion")
-Clip.set_output()
+
+# Output: Archive&Restore runs this file with the Python of the private environment and pipes the
+# frames to ffmpeg. A frame range (test clips, previews) comes through the environment.
+import os, sys
+if os.environ.get("ARCHIVE_START") is not None:
+    Clip = Clip[int(os.environ["ARCHIVE_START"]):int(os.environ["ARCHIVE_END"]) + 1]
+Clip.output(sys.stdout.buffer, y4m=True)
 '''
 
 
@@ -2527,7 +2883,7 @@ DropRoot() {
 FixOwnership() {
     local Odd
     [[ $EUID -eq 0 ]] && return 0
-    Odd=$(find -L "$DataDir" -maxdepth 5 ! -user "$(id -un)" -print -quit 2>/dev/null)
+    Odd=$(find "$DataDir" -maxdepth 5 ! -user "$(id -un)" -print -quit 2>/dev/null)
     [[ -n $Odd ]] || return 0
     if AskYesNo "Some files in the data folder belong to root (left over from a run with sudo):\n\n  $Odd\n\nFix the ownership now? (needs sudo)"; then
         "${SudoCmd[@]}" chown -R "$(id -un):" "$DataDir" || { Warn "Could not change the ownership."; Pause; }
@@ -2535,7 +2891,7 @@ FixOwnership() {
 }
 
 Main() {
-    local Items Pos=0
+    local Items MainHelp Pos=0
     DropRoot
     ScriptDir=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
     # DiskFix first, so that it does not touch what is registered afterwards
@@ -2558,12 +2914,20 @@ Main() {
     FixOwnership
     UseVenv
     while true; do
-        Items=("1. Archive   - copy a disc to your disk (DVD, Blu-ray, CD; optional ddrescue repair)"
-               "2. Restore   - restore archived DVDs (fields, noise, rainbow, upscale)"
+        Items=("1. Archive   - copy a disc to your computer"
+               "2. Restore   - improve archived DVDs"
                "Settings")
-        [[ $DiskFixLoaded == true ]] && Items+=("Disk fix tools (check a drive, Blu-ray key check, shell)")
-        Items+=("Check environment / install missing parts" "Quit")
+        MainHelp=("Copies a DVD, Blu-ray or CD to your computer. The disc type is detected automatically. A rescue mode helps with scratched discs."
+                  "Cleans up noise, dropouts, interlacing and rainbow artifacts of an archived DVD and can upscale it to HD. Shows a live before/after picture while it works."
+                  "Look at and change the saved settings for Restore.")
+        if [[ $DiskFixLoaded == true ]]; then
+            Items+=("Disk fix tools")
+            MainHelp+=("Tools for reading copy-protected discs on drives where this is blocked (for example drives shared over RiftLink).")
+        fi
+        Items+=("Check environment" "Quit")
+        MainHelp+=("Shows which required programs are installed and offers to install what is missing." "")
         MenuStart=$Pos
+        MenuHelp=("${MainHelp[@]}")
         Menu "What do you want to do?" "${Items[@]}" || exit 0
         Pos=$MenuChoice
         case ${Items[$MenuChoice]} in
@@ -2577,4 +2941,4 @@ Main() {
     done
 }
 
-Main
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then Main; fi

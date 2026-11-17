@@ -23,7 +23,7 @@ Urlstone Disk Archiver combines preexisting linux tools with a hand made GUI to 
    - ddrescue
    - cdcargo
 3. Restore:
-    With Restore, you can upscale and enhance singular video files OR whole disks inclusive disk menus! This whole dvd restore is a fully custom feature that has not been done anywhere else.
+    With Restore, you can upscale or and enhance singular video files OR whole disks inclusive disk menus! This whole dvd restore is a fully custom feature that has not been done anywhere else.
 
 While the code was generated with the help of LLMs, the feel, user experience and GUI was hand crafted by us without the use of AI.
 
