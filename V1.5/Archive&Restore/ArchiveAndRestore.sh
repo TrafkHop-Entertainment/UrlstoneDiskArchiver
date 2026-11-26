@@ -61,6 +61,8 @@ TitleLabelList=()
 SelectedTitles=()
 NeedSys=()
 NeedPy=0
+NeedQtgmc=0
+QtgmcReason=""
 NeedCss=0
 NeedAi=0
 SudoCmd=()
@@ -83,8 +85,9 @@ ViewerReady=""
 BenchKey=""
 AiSlow=0
 AiNote=""
+AiHint=""
 AiDeviceNote=""
-BenchLimit=60
+BenchLimit=90
 DiscFrom=""
 DamagedFiles=()
 DiscShown=""
@@ -135,7 +138,7 @@ CropLeft=0; CropRight=0; CropTop=0; CropBottom=0
 Dar=1; OutWidth=0; OutHeight=0; VideoOffset=0
 
 PyPackages=(vapoursynth vapoursynth-bestsource vapoursynth-lsmas vapoursynth-tivtc vapoursynth-mvtools
-            "vapoursynth-mvutensils==9" vapoursynth-znedi3 vapoursynth-eedi3 vapoursynth-zsmooth
+            vapoursynth-mvutensils vapoursynth-znedi3 vapoursynth-eedi3 vapoursynth-zsmooth
             vapoursynth-sangnom vapoursynth-resize2 vapoursynth-decross
             havsfunc vsjetpack numpy)
 
@@ -654,18 +657,22 @@ EnsureScaler() {
 # It uses one small test piece per model, shows a spinner, stops after BenchLimit seconds per model and can be
 # skipped with Esc or X. The result is remembered for the same models and device settings.
 BenchScaler() {
-    local Item Total=0 Device="" Result Dev Sec Avail Hours Key Out="$TempRoot/bench.out" Pid Rc Tick=0 N=0 Count=0 Start Skipped=0 Slow=0 Frames=34500
+    local Item Total=0 Device="" Result Dev Sec Avail Hours Key Out="$TempRoot/bench.out" Pid Rc Tick=0 N=0 Count=0 Start Skipped=0 Slow=0 Frames=34500 Reason UpT=0 RepT=0 Detail=""
     local KeyTimeout=0.25
     ApplyScaler
     Key="$AiModel|$RepairModel|$AiProvider|$AiTile"
     for Item in "$AiModel" "$RepairModel"; do [[ -n $Item && -f $Item ]] && Count=$(( Count + 1 )); done
     (( Count )) || { AiSlow=0; AiNote=""; AiDeviceNote=""; return 0; }
     [[ $Key == "$BenchKey" ]] && return 0
-    AiSlow=0; AiNote=""; AiDeviceNote=""
+    AiSlow=0; AiNote=""; AiDeviceNote=""; AiHint=""
     cat > "$TempRoot/bench.py" <<'ARBENCHEOF'
 import sys, time
 import numpy as np, onnxruntime as Ort
-Model, Prov = sys.argv[1], sys.argv[2]
+Model, Prov, Tile = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    Ort.preload_dlls()      # the CUDA/cuDNN libraries that pip brings are not found by the Linux loader otherwise
+except Exception as E:
+    print("preload_dlls: %s" % E, file=sys.stderr)
 Avail = Ort.get_available_providers()
 Order = {"cuda": ["CUDAExecutionProvider"], "rocm": ["ROCMExecutionProvider"], "cpu": []}.get(
     Prov, [P for P in ("CUDAExecutionProvider", "ROCMExecutionProvider") if P in Avail])
@@ -676,13 +683,20 @@ X = np.zeros((1, 3, 96, 96), np.float32)
 S.run(None, {Name: X})
 T = time.time(); S.run(None, {Name: X}); Dt = time.time() - T
 Frame = Dt * (720 * 576) / (96 * 96) * 1.2
+if S.get_providers()[0] != "CPUExecutionProvider":
+    import math
+    T0 = Tile if Tile > 0 else 256
+    X = np.zeros((1, 3, T0 + 32, T0 + 32), np.float32)
+    S.run(None, {Name: X})
+    T = time.time(); S.run(None, {Name: X}); Dt = time.time() - T
+    Frame = Dt * math.ceil(720 / T0) * math.ceil(576 / T0)
 print(S.get_providers()[0].replace("ExecutionProvider", ""), "%.3f" % Frame, ",".join(P.replace("ExecutionProvider", "") for P in Avail))
 ARBENCHEOF
     TtyQuiet
     for Item in "$AiModel" "$RepairModel"; do
         [[ -n $Item && -f $Item ]] || continue
         N=$(( N + 1 )); : > "$Out"
-        timeout "$BenchLimit" "$PyBin" "$TempRoot/bench.py" "$Item" "$AiProvider" > "$Out" 2>/dev/null </dev/null &
+        timeout "$BenchLimit" "$PyBin" "$TempRoot/bench.py" "$Item" "$AiProvider" "$AiTile" > "$Out" 2> "$TempRoot/bench.err" </dev/null &
         Pid=$!; BgPid=$Pid; Start=$SECONDS
         while kill -0 "$Pid" 2>/dev/null; do
             Tick=$(( Tick + 1 ))
@@ -698,10 +712,12 @@ ARBENCHEOF
         Result=$(cat "$Out" 2>/dev/null)
         [[ -n $Result ]] || continue
         read -r Dev Sec Avail <<< "$Result"
+        if [[ $Item == "$AiModel" ]]; then UpT=$Sec; else RepT=$Sec; fi
         Device=$Dev; Total=$(awk -v A="$Total" -v B="$Sec" 'BEGIN { printf "%.3f", A + B }')
     done
     printf '\r\e[K'; TtyBack
     if (( Skipped )); then BenchKey=""; return 0; fi
+    AiHint="'Classic' or 'not enlarged' without AI repair is the practical choice on this computer."
     BenchKey=$Key
     if (( Slow )); then
         AiSlow=1; AiDeviceNote="PROCESSOR (too slow to even test)"
@@ -713,11 +729,22 @@ ARBENCHEOF
     if [[ $Device == CPU ]]; then
         AiSlow=1
         AiDeviceNote="PROCESSOR, about $Total s per picture (roughly $Hours h per episode)"
-        AiNote="The AI runs on the processor, not on a graphics card: about $Total s per picture, roughly $Hours hours for one 23-minute episode. onnxruntime only offers: ${Avail//,/, }."
+        AiNote="The AI runs on the processor, not on a graphics card: about $Total s per picture, roughly $Hours hours for one 23-minute episode. onnxruntime offers: ${Avail//,/, }."
+        Reason=$(grep -i -m1 'cannot open shared\|failed to create\|error\|no kernel image\|driver version' "$TempRoot/bench.err" 2>/dev/null | cut -c1-230)
+        [[ -n $Reason ]] && AiNote+=$'\n\nWhy the graphics card is not used (message of the AI runtime):\n'"$Reason"
     else
         AiDeviceNote="graphics card ($Device), about $Total s per picture (roughly $Hours h per episode)"
         AiNote="The AI runs on the graphics card ($Device): about $Total s per picture, roughly $Hours hours for one 23-minute episode."
-        awk -v H="$Hours" 'BEGIN { exit !(H > 48) }' && AiSlow=1
+        if awk -v H="$Hours" 'BEGIN { exit !(H > 48) }'; then
+            AiSlow=1
+            Detail=$(awk -v U="$UpT" -v R="$RepT" 'BEGIN { s = ""; if (U > 0) s = s sprintf(" Enlarging %.2f s", U); if (R > 0) s = s sprintf("%sAI repair %.2f s", (s == "" ? " " : ", "), R); print s " per picture." }')
+            AiNote+="$Detail"
+            if awk -v R="$RepT" -v T="$Total" 'BEGIN { exit !(R > 0 && R > T / 2) }'; then
+                AiHint="The AI repair (SwinIR) is the heavy part. With the repair off one episode would take about $(awk -v U="$UpT" -v F="$Frames" 'BEGIN { printf "%.1f", U * F / 3600 }') hours."
+            else
+                AiHint="Try a smaller output size, or 'classic' enlarging."
+            fi
+        fi
     fi
 }
 
@@ -795,7 +822,7 @@ UseVenv() {
 # Fills NeedSys (missing system tools) and NeedPy (1 if the Python side is incomplete).
 CheckEnv() {
     local Show=${1:-} Tool Report Tools=() PyNeeded=0 Lib
-    NeedSys=(); NeedPy=0; NeedCss=0; NeedAi=0
+    NeedSys=(); NeedPy=0; NeedCss=0; NeedAi=0; NeedQtgmc=0
     Say() { [[ $Show == show ]] && printf '%s\n' "$*"; }
     case $EnvScope in
         archive) Tools=(dvdbackup ddrescue lsdvd udisksctl) ;;
@@ -865,7 +892,16 @@ print(f"RESULT={1 if Bad else 0}")
 ARCHECKEOF
 )
     [[ $Show == show ]] && printf '%s\n' "$Report" | grep -v '^RESULT='
-    grep -q '^RESULT=0' <<< "$Report" || NeedPy=1
+    if grep -q '^RESULT=0' <<< "$Report"; then
+        # everything is installed, but do the packages fit together? (vsjetpack and the MVTools plugin must match)
+        if QtgmcTest; then
+            Say "  ok       QTGMC runs (field matching and deinterlacing)"
+        else
+            Say "  broken   QTGMC does not run: $QtgmcReason"; NeedQtgmc=1
+        fi
+    else
+        NeedPy=1
+    fi
     ApplyScaler
     [[ -n $AiModel || -n $RepairModel ]] || return 0
     if "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then
@@ -964,7 +1000,54 @@ InstallEnv() {
         fi
     fi
     UseVenv
+    if (( NeedQtgmc )); then RepairQtgmc; fi
     if (( NeedAi )); then InstallAi; fi
+}
+
+# QtgmcTest  -> 0 when QTGMC (QTempGaussMC from vsjetpack) builds and renders a frame on a tiny test clip.
+# A newer vsjetpack needs a newer MVTools plugin (and the other way round); a pip upgrade of only one of
+# them breaks QTGMC with errors like "Degrain: Function does not take argument(s) named centersuper".
+QtgmcTest() {
+    local Out
+    cat > "$TempRoot/qtgmc_test.py" <<'ARQTEOF'
+import vapoursynth as vs
+core = vs.core
+from vsdeinterlace import QTempGaussMC
+Clip = core.std.BlankClip(width=128, height=96, format=vs.YUV420P8, length=8, fpsnum=25)
+Clip = core.std.SetFrameProp(Clip, prop="_FieldBased", intval=2)
+QTempGaussMC().motion_blur(fps_divisor=2).deinterlace(Clip, tff=True).get_frame(2)
+ARQTEOF
+    if Out=$(timeout 120 "$PyBin" "$TempRoot/qtgmc_test.py" 2>&1); then
+        QtgmcReason=""; return 0
+    fi
+    QtgmcReason=$(printf '%s\n' "$Out" | grep -v '^\s' | tail -n 1 | cut -c1-200)
+    return 1
+}
+
+# RepairQtgmc  -> brings vsjetpack and the MVTools plugin onto versions that work together. Tries the newest
+# pair first, then a pair that was tested to work, and checks QTGMC after each try.
+RepairQtgmc() {
+    local Set Label Pkgs
+    [[ -x $VenvDir/bin/pip ]] || return 1
+    if ! AskYesNo "QTGMC (field matching and deinterlacing) does not run with the installed package versions:\n\n  $QtgmcReason\n\nTry to fix it by updating two packages (vsjetpack, vapoursynth-mvutensils) in the private environment?"; then
+        return 1
+    fi
+    for Set in "the newest versions|-U vsjetpack vapoursynth-mvutensils" "a pair that was tested together|vsjetpack==2.2.7 vapoursynth-mvutensils==9"; do
+        Label=${Set%%|*}; Pkgs=${Set#*|}
+        Header
+        WatchLabel="Installing $Label"; WatchTotal=0
+        # shellcheck disable=SC2086
+        RunWatched "" "$TempRoot/qtgmc_fix.log" "$VenvDir/bin/pip" install -q $Pkgs || continue
+        if QtgmcTest; then
+            Header; Good "QTGMC works now ($Label)."; Pause
+            return 0
+        fi
+    done
+    Header
+    Fail "QTGMC still does not run: $QtgmcReason"
+    Info "Restoring still works: field matching then runs without QTGMC, and interlaced material falls back to a simple deinterlacer. Details: $TempRoot/qtgmc_fix.log"
+    Pause
+    return 1
 }
 
 HasNvidia() { HasCmd nvidia-smi && nvidia-smi -L >/dev/null 2>&1; }
@@ -1016,9 +1099,9 @@ CheckAiDevice() {
         if (( ! AiSlow )); then Header; Good "The AI now runs on the graphics card."; Info "$AiDeviceNote"; Pause; return 0; fi
     fi
     if [[ ${1:-} == ask ]]; then
-        AskYesNo "$AiNote\n\nA restore like this would take extremely long. Continue anyway?" no
+        AskYesNo "$AiNote\n\n$AiHint\n\nA restore like this would take extremely long. Continue anyway?" no
     else
-        Warn "$AiNote"; Info "'Classic' or 'not enlarged' without AI repair is the practical choice here."; Pause
+        Warn "$AiNote"; Info "$AiHint"; Pause
     fi
 }
 
@@ -1027,12 +1110,12 @@ CheckAiDevice() {
 EnsureEnv() {
     EnvScope=$1
     CheckEnv
-    (( ${#NeedSys[@]} == 0 && NeedPy == 0 && NeedAi == 0 )) && return 0
+    (( ${#NeedSys[@]} == 0 && NeedPy == 0 && NeedAi == 0 && NeedQtgmc == 0 )) && return 0
     if AskYesNo "Some required parts are missing.\n\nInstall them automatically now?"; then
         InstallEnv
         CheckEnv
     fi
-    (( ${#NeedSys[@]} == 0 && NeedPy == 0 && NeedAi == 0 ))
+    (( ${#NeedSys[@]} == 0 && NeedPy == 0 && NeedAi == 0 && NeedQtgmc == 0 ))
 }
 
 ShowEnvironment() {
@@ -1041,7 +1124,7 @@ ShowEnvironment() {
     Info "Checking the environment..."
     echo
     CheckEnv show
-    if (( ${#NeedSys[@]} || NeedPy || NeedCss || NeedAi )); then
+    if (( ${#NeedSys[@]} || NeedPy || NeedCss || NeedAi || NeedQtgmc )); then
         if AskYesNo "Something is missing.\n\nInstall the missing parts automatically now?"; then
             InstallEnv
             Header
@@ -1355,7 +1438,7 @@ EnsureTools() {
     done
     (( ${#Missing[@]} )) || return 0
     if AskYesNo "Missing for this job: ${Missing[*]}\n\nInstall them now?"; then
-        NeedSys=("${Missing[@]}"); NeedPy=0; NeedAi=0; NeedCss=0
+        NeedSys=("${Missing[@]}"); NeedPy=0; NeedAi=0; NeedCss=0; NeedQtgmc=0
         InstallEnv
     fi
     for Tool in "${Missing[@]}"; do
@@ -3035,6 +3118,11 @@ def Load(Path):
     raise RuntimeError("No source filter (bs/lsmas/ffms2) worked: " + " | ".join(Errors))
 
 
+def Warn(Text):
+    import sys
+    print("WARNING: " + Text, file=sys.stderr, flush=True)
+
+
 def Need(Namespace, Hint):
     if not hasattr(core, Namespace):
         raise RuntimeError(f"VapourSynth plugin '{Namespace}' is missing: {Hint}")
@@ -3064,10 +3152,15 @@ def Qtgmc(Clip, Tff, Double=False):
 
 
 def OnnxLoad(Path, Provider):
+    import os, sys
     try:
         import onnxruntime as Ort
     except ImportError:
         raise RuntimeError("onnxruntime is missing (pip install onnxruntime, or onnxruntime-gpu for NVIDIA)")
+    try:
+        Ort.preload_dlls()      # pip brings the CUDA/cuDNN libraries, the Linux loader does not find them by itself
+    except Exception:
+        pass
     Available = Ort.get_available_providers()
     if Provider == "cuda":
         Order = ["CUDAExecutionProvider"]
@@ -3078,7 +3171,9 @@ def OnnxLoad(Path, Provider):
     else:
         Order = [P for P in ("CUDAExecutionProvider", "ROCMExecutionProvider") if P in Available]
     Order = [P for P in Order if P in Available] + ["CPUExecutionProvider"]
-    return Ort.InferenceSession(Path, providers=Order)
+    Session = Ort.InferenceSession(Path, providers=Order)
+    print("AI model %s runs on %s" % (os.path.basename(Path), Session.get_providers()[0]), file=sys.stderr, flush=True)
+    return Session
 
 
 def OnnxRun(Session, Array, Tile):
@@ -3168,8 +3263,10 @@ elif Mode == "match":
     Need("tivtc", "pip install vapoursynth-tivtc")
     Clip = SetFieldBased(Clip, 2 if Tff else 1)
     Fallback = None
-    if Mode == "match":
+    try:
         Fallback = Qtgmc(Clip, Tff)
+    except Exception as E:
+        Warn("QTGMC does not run (%s), field matching continues without it" % str(E).strip().splitlines()[-1][:160])
     Kw = dict(order=1 if Tff else 0, mode=1, PP=6)
     if Fallback is not None:
         Kw["clip2"] = Fallback
@@ -3177,7 +3274,13 @@ elif Mode == "match":
     Clip = SetFieldBased(Clip, 0)
 elif Mode == "bob":
     Clip = SetFieldBased(Clip, 2 if Tff else 1)
-    Clip = Qtgmc(Clip, Tff, bool(Cfg.get("double_rate")))
+    try:
+        Clip = Qtgmc(Clip, Tff, bool(Cfg.get("double_rate")))
+    except Exception as E:
+        Warn("QTGMC does not run (%s), a simple deinterlacer is used instead" % str(E).strip().splitlines()[-1][:160])
+        Clip = core.resize.Bob(Clip, tff=bool(Tff))
+        if not Cfg.get("double_rate"):
+            Clip = core.std.SelectEvery(Clip, 2, 0)
     Clip = SetFieldBased(Clip, 0)
 
 # 2. Crop (after deinterlacing, so no field problems)
