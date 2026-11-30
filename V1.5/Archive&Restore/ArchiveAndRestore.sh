@@ -83,6 +83,9 @@ LabItems=()
 ViewerFile=""
 ViewerReady=""
 BenchKey=""
+RepairPasses=1
+RepairMix=100
+LabMoment=0
 AiSlow=0
 AiNote=""
 AiHint=""
@@ -97,12 +100,12 @@ DiscName=""
 ProbeKey=""
 
 # Settings (remembered in the config file)
-Scaler="anime-clean"   # anime, anime-clean, real, real-smooth, real-fast, classic (Spline36) or none
-Repair="strong"        # AI repair of compression damage before the upscaling: off, gentle or strong
+Scaler="anime-clean"   # anime-clean, anime, real-smooth, real, classic (Spline36) or none
+Repair="strong"        # AI repair of artifacts before the upscaling: off, light, strong or strong2
 Height=1080
-Denoise="normal"       # off or normal
+Denoise="normal"       # off, normal or strong
 Spots="on"
-Rainbow="off"          # off or decross
+Rainbow="decross"      # off or decross
 KeepBorders=false
 Deint="auto"
 DoubleRate=false
@@ -116,6 +119,8 @@ DenoiseValue=0
 ChromaPercent=70
 SpotsValue=400
 LiveView="on"
+LiveAudio="off"
+PreviewCount=1
 KeepPreviews=false
 ColorTags="auto"
 Container="mkv"
@@ -128,7 +133,7 @@ Upscale=true
 AiModel=""
 RepairModel=""
 SettingNames=(Scaler Repair Height Denoise Spots Rainbow KeepBorders Deint DoubleRate Codec Crf Preset KeepTemp Overwrite
-              DenoiseValue ChromaPercent SpotsValue LiveView KeepPreviews ColorTags Container
+              DenoiseValue ChromaPercent SpotsValue LiveView LiveAudio PreviewCount KeepPreviews ColorTags Container
               RescueRetries StallMinutes AiProvider AiTile)
 
 # Values reported by the probe step for the current title
@@ -283,13 +288,13 @@ SetConfig() {
 }
 
 SetDefaultSettings() {
-    Scaler="anime-clean"; Repair="strong"; Height=1080; Denoise="normal"; Spots="on"; Rainbow="off"; KeepBorders=false
+    Scaler="anime-clean"; Repair="strong"; Height=1080; Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false
     Deint="auto"; DoubleRate=false; Codec="x265"; Crf=18; Preset="slow"; KeepTemp=false; Overwrite=false
     SetDefaultAdvanced
 }
 
 SetDefaultAdvanced() {
-    DenoiseValue=0; ChromaPercent=70; SpotsValue=400; LiveView="on"; KeepPreviews=false
+    DenoiseValue=0; ChromaPercent=70; SpotsValue=400; LiveView="on"; LiveAudio="off"; PreviewCount=1; KeepPreviews=false
     ColorTags="auto"; Container="mkv"; RescueRetries=3; StallMinutes=3; AiProvider="auto"; AiTile=256
 }
 
@@ -300,7 +305,9 @@ LoadSettings() {
         Value=$(GetConfig "$Name")
         [[ -n $Value ]] && printf -v "$Name" '%s' "$Value"
     done
-    [[ $Denoise == light || $Denoise == strong ]] && Denoise="normal"     # old levels, now on or off
+    [[ $Repair == gentle ]] && Repair=strong            # gentle is gone: strong is better and takes as long
+    [[ $Scaler == real-fast ]] && Scaler=classic        # real-fast is gone: classic does the same
+    [[ $Denoise == light ]] && Denoise=normal
     ApplyScaler
 }
 
@@ -312,21 +319,22 @@ SaveSettings() {
 # ApplyScaler  -> sets Upscale and AiModel from Scaler (and the noise level for real footage)
 # ApplyScaler  -> sets Upscale, AiModel and RepairModel from the settings
 ApplyScaler() {
-    local Level=1 M="$DataDir/models"
-    Upscale=true; AiModel=""; RepairModel=""
-    [[ $Denoise == off ]] && Level=0
-    (( DenoiseValue >= 200 )) && Level=2
+    local M="$DataDir/models"
+    Upscale=true; AiModel=""; RepairModel=""; RepairPasses=1; RepairMix=100
     case $Scaler in
         none)        Upscale=false ;;
         anime)       AiModel="$M/realesrgan/RealESRGANv2-animevideo-xsx2.onnx" ;;
         anime-clean) AiModel="$M/realesrgan/realesr-animevideov3.onnx" ;;
         real)        AiModel="$M/swinir/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x2_GAN.onnx" ;;
         real-smooth) AiModel="$M/swinir/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x2_PSNR.onnx" ;;
-        real-fast)   AiModel="$M/waifu2x_upconv_photo/noise${Level}_scale2.0x_model.onnx" ;;
     esac
     case $Repair in
-        gentle) RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg40.onnx" ;;
-        strong) RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx" ;;
+        light)  RepairModel="$M/dejpeg/dejpeg-v2.onnx" ;;
+        strong2) RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairPasses=2 ;;
+        strong)  RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairMix=90 ;;
+        strong100) RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx" ;;
+        medium)  RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairMix=70 ;;
+        weak)    RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairMix=50 ;;
     esac
 }
 
@@ -338,14 +346,17 @@ SettingsSummary() {
         anime-clean) UpText="AI for anime, clean (realesr-animevideov3), ${Height}p" ;;
         real)        UpText="AI for real footage, detailed (SwinIR real-SR GAN), ${Height}p" ;;
         real-smooth) UpText="AI for real footage, smooth (SwinIR real-SR PSNR), ${Height}p" ;;
-        real-fast)   UpText="AI for real footage, fast (waifu2x photo), ${Height}p" ;;
         classic)     UpText="classic Spline36 resize, ${Height}p" ;;
         none)        UpText="not enlarged, original size" ;;
     esac
     case $Repair in
-        gentle) Fix="AI repair of compression damage, gentle" ;;
-        strong) Fix="AI repair of compression damage, strong" ;;
-        *)      Fix="no AI repair" ;;
+        light)   Fix="AI repair of artifacts, light (DeJPEG v2)" ;;
+        strong)  Fix="AI repair of artifacts (halos, ringing, blotches), strong (90 percent)" ;;
+        strong100) Fix="AI repair of artifacts, full strength (100 percent)" ;;
+        medium)  Fix="AI repair of artifacts, medium (70 percent)" ;;
+        weak)    Fix="AI repair of artifacts, weak (50 percent)" ;;
+        strong2) Fix="AI repair of artifacts, strongest (strong repair twice)" ;;
+        *)       Fix="no AI repair" ;;
     esac
     for Item in "$AiModel" "$RepairModel"; do
         [[ -n $Item && ! -f $Item ]] && { UpText+="   (model not downloaded yet)"; break; }
@@ -534,19 +545,38 @@ AskYesNo() {
 # Settings dialogs
 # ------------------------------------------------------------
 
+# QuickSetup  -> offers the tested combinations; Esc keeps the current settings
+QuickSetup() {
+    MenuHelp=("Clean AI upscaler, strong AI repair, noise removal, dropouts, rainbows, black borders cut. The combination that tested best with a 1990s anime." \
+              "No AI repair (it smooths real footage), the smooth AI upscaler and a strong noise remover." \
+              "A light AI repair instead of the strong noise remover, with the smooth AI upscaler." \
+              "Go through every question with your current settings.")
+    Menu "Start from a recommended setup?" "Anime (recommended for drawn material)" "Real footage: strong noise remover" "Real footage: light AI repair" "No, choose everything myself" || return 0
+    case $MenuChoice in
+        0) Scaler="anime-clean"; Repair="strong"; Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
+        1) Scaler="real-smooth"; Repair="off";    Denoise="strong"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
+        2) Scaler="real-smooth"; Repair="light";  Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
+    esac
+    ApplyScaler
+}
+
 CustomizeSettings() {
+    QuickSetup
     PickOption Scaler "How should the picture be enlarged? A DVD is only 720x576 pixels." \
-        "anime-clean|AI for anime and cartoons, clean (recommended)|The best result in tests: very clean, bold lines and flat colors (realesr-animevideov3). It can subtly reshape tiny details such as eye highlights. Fast." \
-        "anime|AI for anime and cartoons, sharp (weaker in tests)|An older network (RealESRGAN animevideo). Outlines are crisp, but the picture looks more painted and less clean than with the clean version. Fast." \
-        "real|AI for real footage, detailed (films, TV, puppets, home video)|SwinIR real-world super-resolution, a large transformer network trained on noise, blur and compression. It removes line noise, color noise and comb-like stripes and rebuilds edges and texture. Fine fabric can come out too smooth. Needs a graphics card with 4 GB or more." \
-        "real-smooth|AI for real footage, smooth|The same network, trained for fidelity instead of detail. Equally clean, but smoother and waxier, and it invents less." \
-        "real-fast|AI for real footage, fast|waifu2x photo, a small network. Cleans hardly anything and mainly enlarges. For quick tries and weak computers." \
+        "anime-clean|AI for anime and cartoons, clean (recommended for anime)|The best result in tests with a 1990s anime: it keeps the soft look of the original and cleans it, instead of sharpening the blur of the source. Far away details can lose a little. Fast." \
+        "real-smooth|AI for real footage, smooth (recommended for real footage)|SwinIR real-world super-resolution, trained for fidelity. A little less detail than the detailed one, but the brightness is exactly right. Slow." \
+        "real|AI for real footage, detailed|Slightly more detail than the smooth one, but shadows get a little darker and highlights a little brighter. Slow." \
+        "anime|AI for anime and cartoons, sharp (much worse)|Sharpens everything for no reason: the picture becomes too sharp and loses details and colors. Only kept for comparison." \
         "classic|Classic resize (Spline36)|No AI: every new pixel is a smooth blend of the 6x6 nearest old pixels. Very fast and runs on any computer, but nothing is repaired: the picture just becomes bigger and softer." \
         "none|Do not enlarge|Keep 720x576. Only the repair and cleaning steps are applied; your player does the enlarging." || return 1
-    PickOption Repair "AI repair of compression damage (halos, ringing, blotches), before the enlarging" \
-        "strong|Strong (recommended for anime)|Removes more halos and blotches and keeps the colors better. The best result in tests with anime." \
-        "gentle|Gentle|SwinIR trained to remove JPEG-style blocks, halos and ringing. Keeps more detail, removes less." \
-        "off|Off (probably better for real footage, not tested yet)|On real footage and in dark scenes the repair blurred details in early tests, and the real-footage upscalers clean on their own." || return 1
+    PickOption Repair "AI repair of artifacts (halos, ringing, blotches, stray marks), before the enlarging" \
+        "strong|Strong (recommended)|Repairs the noise and almost all halos and keeps the colors. 90 percent of the AI repair go into the picture, so a few more fine details survive than at full strength. Best result in tests with anime and with the puppet film Robbi Tobbi; on other real footage it can smooth too much. It costs a lot of time." \
+        "strong100|Full strength (100 percent)|The AI repair without any mixing. The most thorough, but it sometimes takes away a little too much detail." \
+        "medium|Medium (70 percent)|70 percent of the AI repair, the rest stays as in the original. Weaker, keeps more detail, leaves some halos. For testing." \
+        "weak|Weak (50 percent)|Half of the AI repair, half the original. For testing." \
+        "strong2|Strongest (strong repair twice)|Runs the strong repair two times. In tests it was too strong on the puppet film, so it is only meant for anime. Doubles the time of the repair." \
+        "light|Light (for real footage)|A small network (DeJPEG v2). On real footage it removes a little and at most makes the picture slightly blurrier, which is better than the strong one there. It was built for JPEG blocks, so it can also take away fine details." \
+        "off|Off|No AI repair. On real footage a strong denoiser alone is often the better choice." || return 1
     if [[ $Scaler != none ]]; then
         PickOption Height "Target height (the width follows the real picture shape, 4:3 stays 4:3)" \
             "720|720p|Small files, fast." \
@@ -555,7 +585,8 @@ CustomizeSettings() {
             "2160|2160p - 4K|Very large files, very slow. Only useful on a 4K screen." || return 1
     fi
     PickOption Denoise "Remove noise and grain" \
-        "normal|On (recommended)|Every frame is compared with the frames before and after it. What flickers randomly is averaged away, what moves is kept. The fast real-footage upscaler uses it to pick its own noise level." \
+        "normal|On (recommended for anime)|Every frame is compared with the frames before and after it, and what flickers randomly is averaged away. Light and safe: on anime it is enough, a stronger level showed no visible gain." \
+        "strong|Strong (for real footage)|A much stronger version for real footage, where it smooths grain and noise like a repair would. On fast movement and on small, low-contrast things (a shoe on a floor) it can make them fainter, so check a busy scene." \
         "off|Off|Keep the noise exactly as it is on the disc." || return 1
     PickOption Spots "Remove dropouts and streaks" \
         "on|On (recommended)|Removes short white or black flecks and thin streaks (tape or disc damage). A speck that appears in only one frame is replaced by the picture from the neighbouring frames." \
@@ -583,6 +614,13 @@ DownloadScaler() {
     local Url Name Total Tmp Want
     HasCmd curl || { Fail "curl is needed for the download."; Pause; return 1; }
     case $1 in
+        dejpeg) Url=https://github.com/Miosp/dejpeg/releases/download/v2.0.0/dejpeg-v2.onnx
+                Tmp="$TempRoot/dejpeg-v2.onnx"; mkdir -p "$DataDir/models/dejpeg"
+                WatchLabel="Downloading the light repair model"; WatchTotal=15376612
+                if RunWatched "$Tmp" "$TempRoot/download.log" curl -fsSL --connect-timeout 20 -o "$Tmp" "$Url"; then
+                    mv -f "$Tmp" "$DataDir/models/dejpeg/dejpeg-v2.onnx"; return 0
+                fi
+                Fail "The download failed."; rm -f "$Tmp"; Pause; return 1 ;;
         models) Url=https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/models.v15.16.7z
                 Want="RealESRGANv2/RealESRGANv2-animevideo-xsx2.onnx RealESRGANv2/realesr-animevideov3.onnx upconv_7_photo/noise0_scale2.0x_model.onnx upconv_7_photo/noise1_scale2.0x_model.onnx upconv_7_photo/noise2_scale2.0x_model.onnx upconv_7_photo/noise3_scale2.0x_model.onnx" ;;
         swinir) Url=https://github.com/AmusementClub/vs-mlrt/releases/download/external-models/swinir_v1.7z
@@ -634,6 +672,7 @@ EnsureScaler() {
         [[ -z $Item || -f $Item ]] && continue
         Missing=1
         case $Item in
+            */dejpeg/*) Pack=dejpeg;  [[ " ${Packs[*]} " == *" dejpeg "* ]] || { Packs+=(dejpeg);  Size=$(( Size + 15 )); } ;;
             */swinir/*) Pack=swinir;  [[ " ${Packs[*]} " == *" swinir "* ]] || { Packs+=(swinir);  Size=$(( Size + 1100 )); } ;;
             *)          Pack=models;  [[ " ${Packs[*]} " == *" models "* ]] || { Packs+=(models);  Size=$(( Size + 850 )); } ;;
         esac
@@ -763,6 +802,8 @@ AdvancedItems=(
     "AI: graphics card to use|AiProvider|pick:auto,cuda,rocm,cpu|auto picks an NVIDIA or AMD card if there is one. cpu works everywhere but is very slow."
     "AI: tile size|AiTile|num:0:2048|The picture is processed in pieces of this size. Smaller needs less graphics memory. 0 = the whole picture at once."
     "Live window while encoding|LiveView|pick:on,off|A window opens when a title starts and shows EVERY finished picture: the original (Q) and the restored one (E) of the same moment. It needs a desktop session and costs a little speed. Esc or X closes it."
+    "Live sound (just for fun)|LiveAudio|pick:off,on|Plays the sound of the original together with the live pictures: every picture plays the slice of sound that belongs to it. At a few pictures per second this sounds like a broken record, but it is exactly in step with the pictures. Needs the live window and a sound card."
+    "Pictures per title in the preview|PreviewCount|num:1:8|How many different moments of a title the preview and the comparison lab show (before and after each). The moments are spread evenly over the title, each one a sharp, well lit picture."
     "Keep the preview pictures|KeepPreviews|pick:false,true|false deletes the comparison pictures after you looked at them (they can be 100 MB or more). true saves them next to the results."
     "Keep temporary files after each disc|KeepTemp|pick:false,true|true keeps the extracted titles so running the same disc again skips the extraction. Needs a lot of space."
     "Existing results|Overwrite|pick:false,true|false skips episodes that already exist. true makes them again."
@@ -1209,7 +1250,9 @@ SelectDrive() {
 ScanDisc() {
     local Src=$1 Ix Sel Label
     TitleIxList=(); TitleSelList=(); TitleLabelList=()
-    lsdvd -x -Ox "$Src" 2>/dev/null > "$WorkDir/lsdvd.xml"
+    Info "Asking the disc structure (lsdvd, waits at most 3 minutes)..."
+    timeout 180 lsdvd -x -Ox "$Src" 2>/dev/null > "$WorkDir/lsdvd.xml" < /dev/null \
+        || printf 'lsdvd did not finish (stopped after 3 minutes or failed) for %s\n' "$Src" >> "$RestoreLog"
     while IFS=$'\t' read -r Ix Sel Label; do
         [[ -n $Ix ]] || continue
         TitleIxList+=("$Ix"); TitleSelList+=("$Sel"); TitleLabelList+=("$Label")
@@ -1283,6 +1326,160 @@ def Load(Path):
         return None
 
 
+def LivePlay(Item, Args):
+    # Live view while encoding. The encoder writes every finished picture pair as live_000001.png, live_000002.png, ...
+    # (original left, restored right). Pictures arrive in bursts, so they are buffered (about two seconds worth) and
+    # shown at an even pace that follows the average speed of the encoder. Shown files are deleted.
+    # With sound on, every shown picture plays the slice of the original sound that belongs to it.
+    import math, re
+    from collections import deque
+    Dir, Fps = Item["livedir"], float(Item.get("fps") or 25.0)
+    Every = max(1, int(Item.get("every") or 1))
+    AudioPath = Item.get("audio") or ""
+    pygame.display.init()
+    pygame.font.init()
+    Screen = pygame.display.set_mode((1280, 800), pygame.RESIZABLE)
+    pygame.display.set_caption("Archive&Restore")
+    Small = pygame.font.Font(None, 26)
+    Clock = pygame.time.Clock()
+    Pattern = re.compile(r"live_(\d+)\.png$")
+    Queue, Arrivals = deque(), deque(maxlen=80)
+    St = {"seen": 0, "playing": False, "started": False, "next": 0.0, "after": True, "cur": None,
+          "dirty": True, "shown": 0, "samples": None, "rin": 4.0, "rout": 4.0}
+    Rate, AudioOn = 22050, False
+    if AudioPath:
+        try:
+            pygame.mixer.init(frequency=Rate, size=-16, channels=1, buffer=512)
+            AudioOn = True
+        except Exception:
+            AudioOn = False
+
+    def PlayAudio(Idx):
+        if not AudioOn or St["samples"] is False:
+            return
+        try:
+            import numpy as np
+            if St["samples"] is None:
+                if not os.path.exists(AudioPath):
+                    return
+                import wave
+                W = wave.open(AudioPath, "rb")
+                St["samples"] = np.frombuffer(W.readframes(W.getnframes()), dtype=np.int16)
+                W.close()
+            T = (Idx - 1) * Every / Fps
+            Seg = St["samples"][int(T * Rate):int((T + Every / Fps) * Rate)]
+            if len(Seg) < 64:
+                return
+            Seg = Seg.astype(np.float32)
+            K = min(48, len(Seg) // 2)
+            Seg[:K] *= np.linspace(0.0, 1.0, K)
+            Seg[-K:] *= np.linspace(1.0, 0.0, K)
+            pygame.mixer.Sound(buffer=Seg.astype(np.int16).tobytes()).play()
+        except Exception:
+            St["samples"] = False
+
+    def Scan(Now):
+        try:
+            Names = os.listdir(Dir)
+        except OSError:
+            return
+        New = []
+        for N in Names:
+            M = Pattern.match(N)
+            if M and int(M.group(1)) > St["seen"]:
+                New.append((int(M.group(1)), N))
+        for Idx, N in sorted(New):
+            Queue.append((Idx, os.path.join(Dir, N)))
+            Arrivals.append(Now)
+            St["seen"] = Idx
+
+    def Show(Entry):
+        Idx, Path = Entry
+        Img = Load(Path)
+        try:
+            os.remove(Path)
+        except OSError:
+            pass
+        if Img is None:
+            return
+        Half, H = Img.get_width() // 2, Img.get_height()
+        St["cur"] = (Idx, Img.subsurface((0, 0, Half, H)).copy(), Img.subsurface((Half, 0, Half, H)).copy())
+        St["shown"] += 1
+        St["dirty"] = True
+        PlayAudio(Idx)
+
+    def Draw(Now):
+        Screen.fill((0, 0, 0))
+        W, H = Screen.get_size()
+        Cur = St["cur"]
+        if Cur is None:
+            Msg = "Waiting for the first picture... (Esc or X closes this window)"
+            Screen.blit(Small.render(Msg, True, (230, 230, 230)), (20, 20))
+        else:
+            Idx, Pa, Pb = Cur
+            Img = Pb if St["after"] else Pa
+            Room = (W, H - 70)
+            Sc = min(Room[0] / Img.get_width(), Room[1] / Img.get_height(), 1.0)
+            if Sc < 1.0:
+                Img = pygame.transform.smoothscale(Img, (max(1, int(Img.get_width() * Sc)), max(1, int(Img.get_height() * Sc))))
+            Screen.blit(Img, ((W - Img.get_width()) // 2, 36 + (Room[1] - Img.get_height()) // 2))
+            Tag, Col = ("AFTER  (Q: before)", (255, 235, 90)) if St["after"] else ("BEFORE  (E: after)", (130, 205, 255))
+            Screen.blit(Small.render(Tag, True, Col), (12, 8))
+            Info = "picture %d   buffer %d   encoder %.1f/s   shown %.1f/s%s%s" % (
+                Idx * Every, len(Queue), St["rin"], St["rout"], "" if St["playing"] else "   (buffering)",
+                "   sound on" if AudioOn else "")
+            Screen.blit(Small.render(Info, True, (210, 210, 210)), (12, H - 56))
+            Screen.blit(Small.render("Q: original   E: restored   Esc or X: close", True, (160, 160, 160)), (12, H - 28))
+        pygame.display.flip()
+        St["dirty"] = False
+
+    Last = 0.0
+    while True:
+        Now = time.time()
+        if not Alive(Args.parent):
+            return 0
+        for Ev in pygame.event.get():
+            if Ev.type == pygame.QUIT:
+                return 0
+            if Ev.type == pygame.VIDEORESIZE:
+                St["dirty"] = True
+            if Ev.type == pygame.KEYDOWN:
+                if Ev.key in (pygame.K_ESCAPE, pygame.K_x):
+                    return 0
+                if Ev.key == pygame.K_q:
+                    St["after"] = False; St["dirty"] = True
+                if Ev.key == pygame.K_e:
+                    St["after"] = True; St["dirty"] = True
+        Scan(Now)
+        Recent = [T for T in Arrivals if Now - T <= 10.0]
+        St["rin"] = len(Recent) / max(Now - Recent[0], 1.0) if len(Recent) >= 3 else 4.0
+        St["rout"] = min(max(St["rin"], 0.5), Fps / Every)
+        B = max(2, math.ceil(St["rout"] * 2.0))
+        while len(Queue) > 3 * B + 2:                      # far behind: skip the oldest pictures
+            try:
+                os.remove(Queue.popleft()[1])
+            except OSError:
+                pass
+        if not St["playing"] and len(Queue) >= (max(2, B // 2) if St["started"] else B):
+            St["playing"], St["started"], St["next"] = True, True, Now
+        if St["playing"]:
+            if not Queue:
+                St["playing"] = False
+                St["dirty"] = True
+            elif Now >= St["next"]:
+                Show(Queue.popleft())
+                Adj = 1.0 + 0.3 * max(-1.0, min(1.0, (len(Queue) - B) / B))
+                St["next"] += 1.0 / (St["rout"] * Adj)
+                if St["next"] < Now - 1.0:
+                    St["next"] = Now
+        if Now - Last > 0.25:
+            St["dirty"] = True
+        if St["dirty"]:
+            Last = Now
+            Draw(Now)
+        Clock.tick(60)
+
+
 def Main():
     P = argparse.ArgumentParser()
     P.add_argument("--spec", required=True)
@@ -1290,6 +1487,8 @@ def Main():
     P.add_argument("--windowed", action="store_true")
     Args = P.parse_args()
     Items = json.load(open(Args.spec))
+    if Items and Items[0].get("livedir"):
+        return LivePlay(Items[0], Args)
     pygame.display.init()
     pygame.font.init()
     if Args.windowed:
@@ -2003,7 +2202,7 @@ ExtractTitle() {
 WriteJob() {
     local Src=$1 Dst=$2 Plain=${3:-} Strength=0 Chroma=0 Spot=0 Matrix="470bg" Rain=$Rainbow Model="" Fix="" Item
     ApplyScaler
-    [[ $Denoise == normal ]] && Strength=130
+    case $Denoise in normal) Strength=130 ;; strong) Strength=800 ;; esac
     (( Strength > 0 && DenoiseValue > 0 )) && Strength=$DenoiseValue
     Chroma=$(( Strength * ChromaPercent / 100 ))
     [[ $Spots == on ]] && Spot=$SpotsValue
@@ -2022,6 +2221,7 @@ WriteJob() {
  "crop": [$CropLeft, $CropRight, $CropTop, $CropBottom], "spots": $Spot, "denoise": $Strength,
  "denoise_chroma": $Chroma, "rainbow": "$Rain", "dar": $Dar,
  "ai_model": "$Model", "repair_model": "$Fix", "ai_provider": "$AiProvider", "ai_tile": $AiTile,
+ "repair_passes": $RepairPasses, "repair_mix": $RepairMix,
  "upscale": $Upscale, "matrix": "$Matrix",
  "out": [$OutWidth, $OutHeight]}
 JOBEOF
@@ -2049,7 +2249,7 @@ MonitorEncode() {
     TtyQuiet
     if [[ $LiveOn == true ]]; then
         # one file that ffmpeg rewrites for every finished picture (original left, restored right)
-        printf '[{"live":%s,"caption":"Live: every finished picture. Q original, E restored"}]' "$(JsonStr "$LiveDir/live.png")" > "$Spec"
+        printf '[{"livedir":%s,"fps":%s,"every":%s,"audio":%s}]' "$(JsonStr "$LiveDir")" "$LiveFps" "$LiveEvery" "$(JsonStr "$LiveAudioFile")" > "$Spec"
         "$PyBin" "$ViewerFile" --spec "$Spec" --windowed --parent $$ >/dev/null 2>&1 &
         ViewerPid=$!
     fi
@@ -2058,6 +2258,12 @@ MonitorEncode() {
     printf 'Title %s (%s of %s)   fields: %s   size: %s\n' "$Ix" "$Pos" "$Count" "$FieldMode" "$Tz"
     while kill -0 "$BgPid" 2>/dev/null; do
         ReadProgress "$LiveProg" "$LiveTotal"
+        if [[ $LiveOn == true && -n $ViewerPid ]]; then
+            # nobody is looking any more: the encoder keeps writing pictures, so do not let them pile up
+            if [[ ! -d /proc/$ViewerPid ]] || grep -q '^State:.*Z' "/proc/$ViewerPid/status" 2>/dev/null; then
+                rm -f "$LiveDir"/live_*.png
+            fi
+        fi
         Wide=$(( Cols - 12 )); (( Wide > 50 )) && Wide=50; (( Wide < 10 )) && Wide=10
         if [[ $ProgSpeed != 0.00 ]]; then
             Fps="$ProgFps fps"; Speed="${ProgSpeed}x"
@@ -2092,7 +2298,7 @@ EncodePipeline() {
 # EncodeEpisode <title> <source> <result file> <position> <count> <disc name>
 EncodeEpisode() {
     local Ix=$1 Src=$2 Final=$3 Pos=${4:-1} Count=${5:-1} Name=${6:-} Vpy="$WorkDir/T$1.vpy" Job="$WorkDir/T$1.json"
-    local VideoArgs=() FilterArgs=() OffsetArgs=() ColorArgs=() MapArgs=() ExtraArgs=() LiveArgs=() LiveGraph=()
+    local VideoArgs=() FilterArgs=() OffsetArgs=() ColorArgs=() MapArgs=() ExtraArgs=() LiveArgs=() LiveGraph=() LiveSel=""
     local AudioMaps=(-map '1:a?') AudioCodecs=(-c:a copy)
     local Order Tz Part Prog="$WorkDir/encode_$1.prog" Rc=0 LiveMatrix OutDur
     Part="${Final%.*}.part.${Final##*.}"
@@ -2132,14 +2338,22 @@ EncodeEpisode() {
     # Live view: one extra output of the same encoder. It rewrites ONE picture file for every finished frame:
     # the original on the left, the restored frame on the right (side by side inside ffmpeg, so both always belong
     # to the same moment). The live window cuts the file in two halves. Needs a desktop session.
-    LiveOn=false; LiveW=1280; LiveGraph=()
+    LiveOn=false; LiveW=1024; LiveGraph=(); LiveEvery=1; LiveFps=$Fps; LiveAudioFile=""
     if [[ $LiveView == on ]] && [[ -t 1 ]] && PictureWindowWanted && EnsureViewer; then LiveOn=true; fi
     if [[ $LiveOn == true ]]; then
         LiveDir="$WorkDir/live_$Ix"; rm -rf "$LiveDir"; mkdir -p "$LiveDir"
         LiveH=$(awk -v W="$LiveW" -v D="$Dar" 'BEGIN { h = int(W / D / 2 + 0.5) * 2; if (h < 2) h = 2; print h }')
         LiveMatrix=bt601; [[ $Upscale == true ]] && LiveMatrix=bt709
-        LiveGraph=(-filter_complex "[0:v:0]setpts=PTS-STARTPTS,scale=$LiveW:$LiveH:flags=bicubic:in_color_matrix=$LiveMatrix,format=gbrp[la];[1:v:0]setpts=PTS-STARTPTS,crop=$(( SrcWidth - CropLeft - CropRight )):$(( SrcHeight - CropTop - CropBottom )):$CropLeft:$CropTop,scale=$LiveW:$LiveH:flags=bicubic:in_color_matrix=bt601,format=gbrp[lb];[lb][la]hstack,format=rgb24[live]")
-        LiveArgs=(-map "[live]" -an -sn -fps_mode passthrough -c:v png -compression_level 1 -f image2 -update 1 -atomic_writing 1 "$LiveDir/live.png")
+        # with AI every picture takes long, so every one is shown; without AI it is fast, so only every 4th one
+        [[ -n $AiModel || -n $RepairModel ]] || LiveEvery=4
+        LiveSel=""; (( LiveEvery > 1 )) && LiveSel=",select=not(mod(n\\,$LiveEvery))"
+        if [[ $LiveAudio == on ]]; then
+            LiveAudioFile="$LiveDir/audio.wav"
+            ( ffmpeg -nostdin -v error -y -i "$Src" -vn -map 0:a:0 -ac 1 -ar 22050 -c:a pcm_s16le -f wav "$LiveDir/audio.tmp" 2>>"$RestoreLog" \
+                && mv -f "$LiveDir/audio.tmp" "$LiveAudioFile" ) &
+        fi
+        LiveGraph=(-filter_complex "[0:v:0]setpts=PTS-STARTPTS,scale=$LiveW:$LiveH:flags=bicubic:in_color_matrix=$LiveMatrix,format=gbrp[la];[1:v:0]setpts=PTS-STARTPTS,crop=$(( SrcWidth - CropLeft - CropRight )):$(( SrcHeight - CropTop - CropBottom )):$CropLeft:$CropTop,scale=$LiveW:$LiveH:flags=bicubic:in_color_matrix=bt601,format=gbrp[lb];[lb][la]hstack,format=rgb24${LiveSel}[live]")
+        LiveArgs=(-map "[live]" -an -sn -fps_mode passthrough -c:v png -compression_level 1 -f image2 -atomic_writing 1 "$LiveDir/live_%06d.png")
     fi
     LiveProg=$Prog; LiveTotal=$Duration
     : > "$Prog"
@@ -2166,6 +2380,14 @@ EncodeEpisode() {
     return 0
 }
 
+# RebuildAdmap <damaged IFO> <VIDEO_TS folder> <result file>  -> 0 when the VOBU table was rebuilt from the video files
+RebuildAdmap() {
+    local Line
+    Line=$(timeout 300 "${PyBin:-python3}" "$HelperFile" admap "$1" "$2" "$3" 2>&1) || { printf '%s: rebuilding the VOBU table failed: %s\n' "${1##*/}" "${Line##*$'\n'}" >> "$RestoreLog"; return 1; }
+    printf '%s: the VOBU table was rebuilt from the video files (%s)\n' "${1##*/}" "${Line#ok }" >> "$RestoreLog"
+    [[ $(IfoState "$3") == ok ]]
+}
+
 # IfoState <file>  -> "ok" or the reason why an IFO/BUP file is damaged
 IfoState() { "${PyBin:-python3}" "$HelperFile" ifo "$1" 2>/dev/null || echo "cannot be checked"; }
 
@@ -2188,6 +2410,9 @@ CheckDiscFiles() {
         if [[ -n $Bup && $(IfoState "$Bup") == ok ]]; then
             Fixed+=("$F|$Bup")
             printf '%s %s; its backup copy is used instead\n' "$Name" "$State" >> "$RestoreLog"
+        elif [[ $State == *VOBU_ADMAP* ]] && { Info "$Name: the table is damaged, rebuilding it from the video files..."; true; } && mkdir -p "$WorkDir/rebuilt" && RebuildAdmap "$F" "$Dir" "$WorkDir/rebuilt/$Name"; then
+            Fixed+=("$F|$WorkDir/rebuilt/$Name|rebuilt")
+            printf '%s %s and has no usable backup; a rebuilt copy is used instead\n' "$Name" "$State" >> "$RestoreLog"
         else
             Bad+=("$Name")
             printf '%s %s and has no usable backup\n' "$Name" "$State" >> "$RestoreLog"
@@ -2198,8 +2423,14 @@ CheckDiscFiles() {
         while IFS= read -r F; do ln -s "$F" "$WorkDir/fixed/VIDEO_TS/${F##*/}"; done < <(find "$Dir" -maxdepth 1 -type f)
         for Item in "${Fixed[@]}"; do
             Name=${Item%%|*}; Name=${Name##*/}
+            Bup=${Item#*|}; Bup=${Bup%%|*}
             rm -f "$WorkDir/fixed/VIDEO_TS/$Name"
-            cp "${Item#*|}" "$WorkDir/fixed/VIDEO_TS/$Name"
+            cp "$Bup" "$WorkDir/fixed/VIDEO_TS/$Name"
+            if [[ $Item == *"|rebuilt" ]]; then      # the backup copy has to say the same
+                for F in "$WorkDir/fixed/VIDEO_TS/${Name%.*}".[Bb][Uu][Pp]; do
+                    [[ -e $F || -L $F ]] && { rm -f "$F"; cp "$Bup" "$F"; }
+                done
+            fi
         done
         DiscFrom="$WorkDir/fixed"
     fi
@@ -2218,15 +2449,24 @@ CheckDiscFiles() {
 #       (DSI/PCI) of every VOB to rebuild the cell table (VTS_C_ADT), the VOBU table (VTS_VOBU_ADMAP) and the
 #       program chains (VTS_PGCIT). Menus cannot be recovered that way, only the titles.
 FixOneDvd() {
-    local Src=$1 Out=$2 Dir F Base Name State Bup BupState NOk=0 NFix=0 Lost=() Report Count
+    local Src=$1 Out=$2 Dir F Base Name State Bup BupState NOk=0 NFix=0 NRebuilt=0 Lost=() Report Count
     Report="$Out/fix_report.txt"
     Dir=$(find "$Src" -maxdepth 1 -type d -iname VIDEO_TS | head -n 1)
-    [[ -n $Dir ]] || { Fail "No VIDEO_TS folder in $Src"; return 1; }
-    mkdir -p "$Out"
-    printf 'Fix DVD folder: %s -> %s (%s)\n' "$Src" "$Out" "$(date '+%F %T')" > "$Report"
+    [[ -n $Dir ]] || { Fail "No VIDEO_TS folder in $Src"; Pause; return 1; }
+    mkdir -p "$Out" || { Fail "The folder $Out cannot be created."; Pause; return 1; }
+    # A copy from an earlier try can be read-only (the copy took the read-only rights of the disc files along):
+    # make everything in the target writable first, and do not copy the read-only rights again.
+    chmod -R u+rwX "$Out" 2>/dev/null
+    printf 'Fix DVD folder: %s -> %s (%s)\n' "$Src" "$Out" "$(date '+%F %T')" > "$Report" 2>/dev/null || {
+        Fail "Cannot write into $Out (no permission). Choose another folder or remove the old copy."; Pause; return 1; }
     WatchLabel="Copying the folder"; WatchTotal=$(SourceBytes "$Dir")
-    RunWatched "$Out" "$Report" cp -a "$Dir" "$Out/" || { Fail "The copy failed (is there enough space?)."; return 1; }
-    [[ -d $Src/AUDIO_TS ]] && cp -a "$Src/AUDIO_TS" "$Out/" 2>/dev/null
+    if ! RunWatched "$Out" "$Report" cp -r --no-preserve=mode,ownership -- "$Dir" "$Out/"; then
+        Fail "The copy failed (not enough space, or no permission?). The last lines of the report:"
+        tail -n 4 "$Report" 2>/dev/null
+        Pause; return 1
+    fi
+    [[ -d $Src/AUDIO_TS ]] && cp -r --no-preserve=mode,ownership -- "$Src/AUDIO_TS" "$Out/" 2>/dev/null
+    chmod -R u+rwX "$Out" 2>/dev/null
     Dir=$(find "$Out" -maxdepth 1 -type d -iname VIDEO_TS | head -n 1)
     while IFS= read -r F; do
         Name=${F##*/}; Base=${Name%.*}
@@ -2241,6 +2481,9 @@ FixOneDvd() {
         elif [[ $BupState == ok ]]; then
             cp "$Bup" "$F"; NFix=$(( NFix + 1 ))
             printf '%s %s: replaced by its backup copy\n' "$Name" "$State" >> "$Report"
+        elif [[ $State == *VOBU_ADMAP* ]] && RebuildAdmap "$F" "$Dir" "$TempRoot/rebuilt_$Name"; then
+            cp "$TempRoot/rebuilt_$Name" "$F"; [[ -n $Bup ]] && cp "$TempRoot/rebuilt_$Name" "$Bup"
+            NRebuilt=$(( NRebuilt + 1 )); printf '%s %s: the VOBU table was rebuilt from the video files\n' "$Name" "$State" >> "$Report"
         else
             Lost+=("$Name"); printf '%s %s and the backup is not usable (%s)\n' "$Name" "$State" "$BupState" >> "$Report"
         fi
@@ -2248,6 +2491,7 @@ FixOneDvd() {
     Header
     Good "$NOk table-of-contents file(s) were fine"
     (( NFix )) && Good "$NFix repaired from the backup copy"
+    (( NRebuilt )) && Good "$NRebuilt rebuilt from the video files (the damaged table of contents of the disc)"
     for Name in "${Lost[@]}"; do Bad "$Name is damaged and cannot be repaired (no usable backup)"; done
     if HasCmd lsdvd; then
         Count=$(lsdvd "$Out" 2>/dev/null | grep -c '^Title:')
@@ -2264,20 +2508,38 @@ FixOneDvd() {
 
 # ReportVobs <VIDEO_TS folder>  -> tells whether the video files have empty spots or are still encrypted
 ReportVobs() {
-    local Dir=$1 Line Name Sectors Zero Gaps Packs Scr Problem=0 Files=()
+    local Dir=$1 Line Name Sectors Zero Gaps Packs Scr Detail Shown="" Errs More=0 Encrypted=0 Problem=0 Files=()
     mapfile -t Files < <(find "$Dir" -maxdepth 1 -type f -iname '*.vob' | sort)
     (( ${#Files[@]} )) || return 0
     Info "Checking the video files for empty spots and for encryption (can take a while)..."
     while IFS= read -r Line; do
-        IFS='|' read -r Name Sectors Zero Gaps Packs Scr <<< "$Line"
+        IFS='|' read -r Name Sectors Zero Gaps Packs Scr Detail <<< "$Line"
         if (( Scr > 0 )); then
-            Problem=1; Bad "$Name: $Scr of $Packs sectors are still ENCRYPTED. Programs without libdvdcss show blocks and stutter."
+            Problem=1
+            if [[ -n $Shown ]]; then More=$(( More + 1 )); continue; fi
+            Bad "$Name: $Scr of $Packs sectors carry the encryption flag."
+            if [[ -z $Shown ]]; then
+                Shown=1
+                Info "Detail: $Detail"
+                Errs=$(timeout 90 ffmpeg -nostdin -v error -t 20 -i "$Dir/$Name" -f null - 2>&1 < /dev/null | grep -c .)
+                if (( Errs > 20 )); then
+                    Bad "Test: ffmpeg finds $Errs errors in the first 20 seconds. The data really is still encrypted."
+                    Encrypted=1
+                else
+                    Good "Test: ffmpeg decodes the first 20 seconds with $Errs error(s). The flag is a false alarm, the data is readable."
+                fi
+            fi
         elif (( Zero > 0 )); then
             Problem=1; Warn "$Name: $Zero empty sectors in $Gaps spots ($(FmtSize $(( Zero * 2048 )))), probably unreadable places of the disc. Playing shows blocks there."
         else
             Good "$Name: complete ($(FmtSize $(( Sectors * 2048 ))), nothing empty, not encrypted)"
         fi
     done < <("$PyBin" "$HelperFile" vobscan "${Files[@]}" 2>/dev/null)
+    (( More )) && Warn "$More more video file(s) show the same pattern."
+    if (( Encrypted )); then
+        Info "This copy still contains encrypted sectors. Opened as a DVD folder (VLC, or ffmpeg with libdvdcss) they are decrypted on the fly;"
+        Info "read as single files they show blocks and stutter. If a restore shows blocks, make the copy again from the disc drive."
+    fi
     return "$Problem"
 }
 
@@ -2352,10 +2614,14 @@ PrepareTitles() {
 # Render one frame of a job (VapourSynth under Python) with ffmpeg: RenderFrame <job> <frame> <png>
 # Render one frame of a job (VapourSynth under Python) with ffmpeg: RenderFrame <job> <frame> <png>
 RenderFrame() {
-    local Vpy="${1%.json}.vpy"
+    local Vpy="${1%.json}.vpy" M
     "$PyBin" "$HelperFile" vpy "$1" "$Vpy" 2>>"$RestoreLog"
+    # The frames come without a color tag, so ffmpeg would guess BT.601 for every picture. The data is BT.709 when
+    # the picture was enlarged and stays BT.601 otherwise: say which, or the colors of the pictures do not match.
+    M=$("$PyBin" -c 'import json, sys; print("bt709" if json.load(open(sys.argv[1]))["upscale"] else "bt601")' "$1" 2>/dev/null || echo bt601)
     env ARCHIVE_START="$2" ARCHIVE_END="$2" "$PyBin" "$Vpy" 2>>"$RestoreLog" |
-        ffmpeg -nostdin -v error -y -f yuv4mpegpipe -i - -frames:v 1 "$3" 2>>"$RestoreLog"
+        ffmpeg -nostdin -v error -y -f yuv4mpegpipe -i - -frames:v 1 \
+            -vf "scale=in_color_matrix=$M:in_range=limited,format=rgb24" "$3" 2>>"$RestoreLog"
 }
 
 # ---------------------------------------------------------------- previews and the comparison lab
@@ -2367,7 +2633,7 @@ RenderFrame() {
 ScalerName() {
     case $1 in
         anime) echo "AI anime sharp" ;; anime-clean) echo "AI anime clean" ;; real) echo "AI real detailed" ;;
-        real-smooth) echo "AI real smooth" ;; real-fast) echo "AI real fast" ;; classic) echo "Classic Spline36" ;;
+        real-smooth) echo "AI real smooth" ;; classic) echo "Classic Spline36" ;;
         *) echo "Not enlarged" ;;
     esac
 }
@@ -2379,17 +2645,20 @@ RepairReady() { ( Repair=$1; ApplyScaler; [[ -f $RepairModel ]] ); }
 # ModelsMissing  -> 0 when at least one AI model of the whole catalog is not on this computer
 ModelsMissing() {
     local S R
-    for S in anime anime-clean real real-smooth real-fast; do ScalerReady "$S" || return 0; done
-    for R in gentle strong; do RepairReady "$R" || return 0; done
+    for S in anime anime-clean real real-smooth; do ScalerReady "$S" || return 0; done
+    for R in light strong strong2; do RepairReady "$R" || return 0; done
     return 1
 }
 
 # PickPreviewTime <title>  -> second of a good picture (uses Duration of the title)
-PickPreviewTime() {
-    local T
-    T=$("$PyBin" "$HelperFile" pick "$WorkDir/T$1.src.mkv" "$Duration" 2>>"$RestoreLog")
-    [[ $T =~ ^[0-9]+$ ]] || T=$(( ${Duration%.*} / 3 ))
-    echo "$T"
+PickPreviewTime() { PickPreviewTimes "$1" 1; }
+
+# PickPreviewTimes <title> [count]  -> prints the moments (seconds), one per line; count defaults to PreviewCount
+PickPreviewTimes() {
+    local N=${2:-$PreviewCount} T
+    while IFS= read -r T; do
+        [[ $T =~ ^[0-9]+$ ]] && echo "$T"
+    done < <("$PyBin" "$HelperFile" pick "$WorkDir/T$1.src.mkv" "$Duration" "$N" 2>>"$RestoreLog")
 }
 
 # RenderTile <title> <second> <png> [Name=Value | plain]...  -> one frame with the settings changed as listed
@@ -2462,7 +2731,7 @@ PreparePreview() {
 # PreviewTitles  -> one picture per selected title: original next to restored
 # PreviewTitles  -> one picture per selected title: original (Q) and restored (E)
 PreviewTitles() {
-    local Ix T Dir="$WorkDir/preview" Items=() N=0
+    local Ix T Times=() M=0 Dir="$WorkDir/preview" Items=() N=0
     PreparePreview || return 1
     Header
     printf 'Making the preview pictures...\n\n'
@@ -2471,15 +2740,19 @@ PreviewTitles() {
         # shellcheck disable=SC1090
         source "$WorkDir/T$Ix.meta"
         printf '\r\e[K  Title %s (%s of %s): looking for a good picture...' "$Ix" "$N" "${#SelectedTitles[@]}"
-        T=$(PickPreviewTime "$Ix")
-        printf '\r\e[K  Title %s (%s of %s): rendering at %s s...' "$Ix" "$N" "${#SelectedTitles[@]}" "$T"
-        RenderTile "$Ix" "$T" "$Dir/tiles/Title${Ix}_original.png" plain Scaler=classic
-        RenderTile "$Ix" "$T" "$Dir/tiles/Title${Ix}_restored.png"
-        if [[ -s $Dir/tiles/Title${Ix}_original.png && -s $Dir/tiles/Title${Ix}_restored.png ]]; then
-            Items+=("$Dir/tiles/Title${Ix}_original.png|$Dir/tiles/Title${Ix}_restored.png|Title $Ix at $(FmtTime "$T"): original (Q) and restored (E)")
-        else
-            Warn "Title $Ix: the picture could not be made. Details: $RestoreLog"
-        fi
+        mapfile -t Times < <(PickPreviewTimes "$Ix")
+        (( ${#Times[@]} )) || Times=($(( ${Duration%.*} / 3 )))
+        for T in "${Times[@]}"; do
+            M=$(( M + 1 ))
+            printf '\r\e[K  Title %s (%s of %s): rendering at %s s...' "$Ix" "$N" "${#SelectedTitles[@]}" "$T"
+            RenderTile "$Ix" "$T" "$Dir/tiles/Title${Ix}_${M}_original.png" plain Scaler=classic
+            RenderTile "$Ix" "$T" "$Dir/tiles/Title${Ix}_${M}_restored.png"
+            if [[ -s $Dir/tiles/Title${Ix}_${M}_original.png && -s $Dir/tiles/Title${Ix}_${M}_restored.png ]]; then
+                Items+=("$Dir/tiles/Title${Ix}_${M}_original.png|$Dir/tiles/Title${Ix}_${M}_restored.png|Title $Ix at $(FmtTime "$T"): original (Q) and restored (E)")
+            else
+                Warn "Title $Ix: the picture could not be made. Details: $RestoreLog"
+            fi
+        done
     done
     printf '\r\e[K'
     (( ${#Items[@]} )) && ViewPictures "${Items[@]}"
@@ -2494,17 +2767,22 @@ LabAxis() {
     case $1 in
         scalers)
             LabLabels+=("Classic Spline36 + your settings");     LabVars+=("Scaler=classic")
-            for S in anime anime-clean real real-smooth real-fast; do
+            for S in anime anime-clean real real-smooth; do
                 ScalerReady "$S" || continue
                 LabLabels+=("$(ScalerName "$S") + your settings"); LabVars+=("Scaler=$S")
             done ;;
         repair)
             LabLabels+=("No AI repair");                         LabVars+=("Repair=off")
-            RepairReady gentle && { LabLabels+=("Gentle AI repair");  LabVars+=("Repair=gentle"); }
-            RepairReady strong && { LabLabels+=("Strong AI repair");  LabVars+=("Repair=strong"); } ;;
+            RepairReady light   && { LabLabels+=("Light AI repair");     LabVars+=("Repair=light"); }
+            RepairReady strong  && { LabLabels+=("Full strength 100 percent"); LabVars+=("Repair=strong100"); }
+            RepairReady strong  && { LabLabels+=("Strong 90 percent (recommended)"); LabVars+=("Repair=strong"); }
+            RepairReady strong  && { LabLabels+=("Medium 70 percent");   LabVars+=("Repair=medium"); }
+            RepairReady strong  && { LabLabels+=("Weak 50 percent");     LabVars+=("Repair=weak"); }
+            RepairReady strong2 && { LabLabels+=("Strongest AI repair (twice)"); LabVars+=("Repair=strong2"); } ;;
         cleaning)
             LabLabels+=("No cleaning");                          LabVars+=("Denoise=off Spots=off Rainbow=off")
-            LabLabels+=("Noise");                                LabVars+=("Denoise=normal Spots=off Rainbow=off")
+            LabLabels+=("Noise on");                             LabVars+=("Denoise=normal Spots=off Rainbow=off")
+            LabLabels+=("Noise strong (real footage)");          LabVars+=("Denoise=strong Spots=off Rainbow=off")
             LabLabels+=("Noise + dropouts");                     LabVars+=("Denoise=normal Spots=on Rainbow=off")
             LabLabels+=("Noise + dropouts + rainbows");          LabVars+=("Denoise=normal Spots=on Rainbow=decross") ;;
         fields)
@@ -2523,10 +2801,10 @@ LabRender() {
     Count=${#LabLabels[@]}
     for I in "${!LabLabels[@]}"; do
         printf '\r\e[K  %s: picture %s of %s (%s)...' "$Name" "$(( I + 1 ))" "$Count" "${LabLabels[$I]}"
-        Png="$Dir/tiles/${Axis}_$I.png"
+        Png="$Dir/tiles/${Axis}_${LabMoment}_$I.png"
         IFS=' ' read -ra V <<< "${LabVars[$I]}"
         RenderTile "$Ix" "$T" "$Png" "${V[@]}"
-        if [[ -s $Png ]]; then LabItems+=("$Orig|$Png|Test $Name: ${LabLabels[$I]}   (everything else as in your settings)"); else Warn "Skipped: ${LabLabels[$I]}"; fi
+        if [[ -s $Png ]]; then LabItems+=("$Orig|$Png|Test $Name at $(FmtTime "$T"): ${LabLabels[$I]}   (everything else as in your settings)"); else Warn "Skipped: ${LabLabels[$I]}"; fi
     done
 }
 # CompareLab  -> try the options on one picture of the first selected title
@@ -2534,23 +2812,23 @@ LabRender() {
 # CompareLab  -> try the options on one picture of the first selected title. Every version is one full picture:
 # A/D switch between the versions, Q shows the original, E the version.
 CompareLab() {
-    local Ix=${SelectedTitles[0]} T Axis Axes=() Orig="$WorkDir/preview/tiles/original.png"
-    LabItems=()
+    local Ix=${SelectedTitles[0]} T Times=() Axis Axes=() Orig=""
+    LabItems=(); LabMoment=0
     MenuStart=0
     MenuHelp=("CHANGES: only the enlarging method (classic, then every AI upscaler on this computer).\nKEPT as in your settings: AI repair, cleaning, fields, size." \
-              "CHANGES: only the AI repair (none, gentle, strong).\nKEPT as in your settings: upscaler, cleaning, fields, size." \
-              "CHANGES: only the cleaning (none, noise, noise + dropouts, noise + dropouts + rainbows).\nKEPT as in your settings: upscaler, AI repair, fields, size." \
+              "CHANGES: only the AI repair (none, light, 100, 90, 70 and 50 percent strong, strongest).\nKEPT as in your settings: upscaler, cleaning, fields, size." \
+              "CHANGES: only the cleaning (none, noise on, noise strong, noise + dropouts, noise + dropouts + rainbows).\nKEPT as in your settings: upscaler, AI repair, fields, size." \
               "CHANGES: only how the interlacing is handled (untouched, re-paired, deinterlaced).\nKEPT as in your settings: upscaler, AI repair, cleaning, size." \
               "Runs the four tests above one after the other (four times as long). It does NOT combine them: every picture still changes only one thing.")
     Menu "Comparison lab\n\nOrder of the steps in the real restore: 1 rainbows, 2 fields, 3 dropouts, 4 noise, 5 AI repair, 6 AI enlarging (the last restoring step), then one final resize to the exact size.\n\nEvery test changes ONE of these steps and keeps the others as in your settings. It uses title $Ix and picks a sharp, well lit moment. A/D switch between the pictures, Q shows the original, E the restored one. One picture takes seconds on a graphics card and minutes on the processor." \
-        "Enlarging method: classic and every AI upscaler" "AI repair: none, gentle, strong" "Cleaning: noise, dropouts, rainbows" "Fields: how interlacing is handled" "All four tests, one after the other" || return 0
+        "Enlarging method: classic and every AI upscaler" "AI repair: none, light, strong in several strengths, strongest" "Cleaning: noise, dropouts, rainbows" "Fields: how interlacing is handled" "All four tests, one after the other" || return 0
     case $MenuChoice in 0) Axes=(scalers) ;; 1) Axes=(repair) ;; 2) Axes=(cleaning) ;; 3) Axes=(fields) ;; 4) Axes=(scalers repair cleaning fields) ;; esac
     PreparePreview || return 1
     if [[ ${Axes[0]} == scalers || ${Axes[0]} == repair ]] && ModelsMissing; then
         if AskYesNo "Not every AI model is on this computer yet, so some pictures would be missing.\n\nDownload all of them now? (about 2 GB; the programs keep only the few files they need)"; then
             "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null || InstallAi
             if "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then
-                Header; DownloadScaler models; DownloadScaler swinir
+                Header; DownloadScaler models; DownloadScaler swinir; DownloadScaler dejpeg
             fi
         fi
     fi
@@ -2558,9 +2836,14 @@ CompareLab() {
     source "$WorkDir/T$Ix.meta"
     Header
     printf 'Making the comparison pictures...\n\n'
-    T=$(PickPreviewTime "$Ix")
-    RenderTile "$Ix" "$T" "$Orig" plain Scaler=classic
-    for Axis in "${Axes[@]}"; do LabRender "$Axis" "$Ix" "$T" "$Orig"; done
+    mapfile -t Times < <(PickPreviewTimes "$Ix")
+    (( ${#Times[@]} )) || Times=($(( ${Duration%.*} / 3 )))
+    for T in "${Times[@]}"; do
+        LabMoment=$(( LabMoment + 1 ))
+        Orig="$WorkDir/preview/tiles/original_$LabMoment.png"
+        RenderTile "$Ix" "$T" "$Orig" plain Scaler=classic
+        for Axis in "${Axes[@]}"; do LabRender "$Axis" "$Ix" "$T" "$Orig"; done
+    done
     printf '\r\e[K'
     if (( ${#LabItems[@]} )); then
         ViewPictures "${LabItems[@]}"
@@ -3053,12 +3336,77 @@ def CmdIfo(Args):
     print(IfoState(Args.file))
 
 
+def CmdAdmap(Args):
+    # Rebuilds VTS_VOBU_ADMAP of a title set IFO. The table is the list of start sectors of all VOBUs, counted from the
+    # first sector of VTS_xx_1.VOB over all VOB files of the set. Every VOBU starts with a navigation pack (never
+    # encrypted): pack header, a PCI packet at byte 38 and a DSI packet at byte 1024, both private stream 2 (0xBF).
+    import numpy as np
+    Data = bytearray(open(Args.ifo, "rb").read())
+    M = re.match(r"vts_(\d\d)_0\.ifo$", os.path.basename(Args.ifo).lower())
+    if not M or bytes(Data[:12]) != b"DVDVIDEO-VTS":
+        sys.exit("not a title set IFO")
+    Sector = int.from_bytes(Data[0xE4:0xE8], "big")
+    if not Sector:
+        sys.exit("the IFO has no pointer to a VOBU table")
+    Files = sorted(N for N in os.listdir(Args.dir) if re.match(r"vts_%s_[1-9]\.vob$" % M.group(1), N.lower()))
+    if not Files:
+        sys.exit("no video files for this title set")
+    # Walk from navigation pack to navigation pack: the DSI packet of every VOBU says where the VOBU ends (vobu_ea, a
+    # big-endian number at byte 1039, counted in sectors from this pack), so the next VOBU starts right behind it.
+    # Only about one sector per VOBU is read, not the whole file. If the chain breaks (damaged sector) it goes on
+    # sector by sector until the next navigation pack.
+    import bisect
+    Paths = [os.path.join(Args.dir, N) for N in Files]
+    Sizes = [os.path.getsize(P) // 2048 for P in Paths]
+    Bounds = [0]
+    for N in Sizes:
+        Bounds.append(Bounds[-1] + N)
+    Total = Bounds[-1]
+    Handles = {}
+
+    def ReadSector(G):
+        I = bisect.bisect_right(Bounds, G) - 1
+        if I not in Handles:
+            Handles[I] = open(Paths[I], "rb")
+        Handles[I].seek((G - Bounds[I]) * 2048)
+        return Handles[I].read(2048)
+
+    def IsNav(B):
+        return (len(B) == 2048 and B[0:4] == b"\x00\x00\x01\xba" and B[38:42] == b"\x00\x00\x01\xbf"
+                and B[1024:1028] == b"\x00\x00\x01\xbf")
+
+    Starts, G = [], 0
+    while G < Total:
+        B = ReadSector(G)
+        if IsNav(B):
+            Starts.append(G)
+            Ea = int.from_bytes(B[1039:1043], "big")
+            if 0 < Ea < 0x100000 and G + Ea + 1 <= Total:
+                G += Ea + 1
+                continue
+        G += 1
+    if not Starts:
+        sys.exit("no navigation packs found in the video files")
+    Table = (4 * len(Starts) + 3).to_bytes(4, "big") + b"".join(int(S).to_bytes(4, "big") for S in Starts)
+    Offset = Sector * 2048
+    if Offset > len(Data):
+        sys.exit("the pointer to the VOBU table lies outside of the file")
+    Need = Offset + len(Table)
+    if Need > len(Data):                       # the table needs more room than the damaged copy had
+        Data.extend(bytes(((Need + 2047) // 2048) * 2048 - len(Data)))
+        Data[0x1C:0x20] = (len(Data) // 2048 - 1).to_bytes(4, "big")
+    Data[Offset:Offset + len(Table)] = Table
+    open(Args.out, "wb").write(bytes(Data))
+    print("ok %d %d" % (len(Starts), Starts[0]))
+
+
 def CmdVobscan(Args):
     # Per VOB file: empty sectors (unreadable spots of a rescued disc are filled with zeros) and sectors that are
     # still CSS encrypted (the scrambling bits in the PES header, the same test libdvdcss uses).
     import numpy as np
     for Path in Args.files:
         Zero, Packs, Scr, Pos, Idx = 0, 0, 0, 0, []
+        Kinds, Flags, First = {"video": 0, "audio": 0}, {}, []
         with open(Path, "rb") as F:
             while True:
                 Buf = F.read(2048 * 2048)
@@ -3069,22 +3417,41 @@ def CmdVobscan(Args):
                 Z = ~A.any(axis=1)
                 Pack = (A[:, 0] == 0) & (A[:, 1] == 0) & (A[:, 2] == 1) & (A[:, 3] == 0xBA)
                 Zero += int(Z.sum()); Packs += int(Pack.sum())
-                Scr += int((Pack & ((A[:, 20] & 0x30) != 0)).sum())
+                Sid = A[:, 17]
+                Pes = (A[:, 14] == 0) & (A[:, 15] == 0) & (A[:, 16] == 1) & (((Sid >= 0xE0) & (Sid <= 0xEF)) | (Sid == 0xBD) | ((Sid >= 0xC0) & (Sid <= 0xDF)))
+                Flagged = Pack & Pes & ((A[:, 13] & 7) == 0) & ((A[:, 20] & 0x30) != 0)
+                Scr += int(Flagged.sum())
+                if Flagged.any():
+                    Ix = np.flatnonzero(Flagged)
+                    Kinds["video"] += int(((Sid[Ix] >= 0xE0) & (Sid[Ix] <= 0xEF)).sum()); Kinds["audio"] += int((~((Sid[Ix] >= 0xE0) & (Sid[Ix] <= 0xEF))).sum())
+                    for V in np.unique(A[Ix, 20]):
+                        Flags[int(V)] = Flags.get(int(V), 0) + int((A[Ix, 20] == V).sum())
+                    if len(First) < 12:
+                        First.extend((Ix[:12 - len(First)] + Pos).tolist())
                 if len(Idx) < 200000:
                     Idx.extend((np.flatnonzero(Z) + Pos).tolist())
                 Pos += N
         Gaps = sum(1 for I, V in enumerate(Idx) if I == 0 or V != Idx[I - 1] + 1)
-        print("|".join(str(X) for X in (os.path.basename(Path), Pos, Zero, Gaps, Packs, Scr)))
+        Detail = "video %d, audio/other %d; flag bytes %s; first sectors %s" % (
+            Kinds["video"], Kinds["audio"], ",".join("0x%02X:%d" % (K, V) for K, V in sorted(Flags.items())), " ".join(map(str, First[:8])))
+        print("|".join(str(X) for X in (os.path.basename(Path), Pos, Zero, Gaps, Packs, Scr, Detail if Scr else "")))
 
 
 # ------------------------------------------------------------ Picking a good preview moment
 def CmdPick(Args):
-    # A revealing picture: well lit (no black frame, no fade) and rich in detail
+    # Revealing pictures: well lit (no black frame, no fade) and rich in detail. Count pictures, one from each
+    # equal part of the title; every one is printed on its own line.
     Duration = float(Args.duration)
+    Count = max(1, int(Args.count))
+    for Part in range(Count):
+        print(PickOne(Args.video, Duration, 0.08 + 0.84 * Part / Count, 0.08 + 0.84 * (Part + 1) / Count))
+
+
+def PickOne(Video, Duration, Lo, Hi):
     Best, BestScore = None, -1.0
     for K in range(1, 10):
-        T = Duration * (0.08 + 0.84 * K / 10)
-        Run = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{T:.2f}", "-i", Args.video, "-frames:v", "1",
+        T = Duration * (Lo + (Hi - Lo) * K / 10)
+        Run = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{T:.2f}", "-i", Video, "-frames:v", "1",
                               "-vf", "scale=160:120,format=gray", "-f", "rawvideo", "-"], capture_output=True)
         Data = Run.stdout
         if len(Data) < 160 * 120:
@@ -3097,7 +3464,7 @@ def CmdPick(Args):
         Score = Grad + 0.1 * Spread
         if Score > BestScore:
             Best, BestScore = T, Score
-    print(int(Best if Best is not None else Duration / 3))
+    return int(Best if Best is not None else Duration * (Lo + Hi) / 2)
 
 
 # ------------------------------------------------------------ VapourSynth script
@@ -3181,8 +3548,19 @@ def OnnxRun(Session, Array, Tile):
     import numpy as np
     Name = Session.get_inputs()[0].name
     H, W = Array.shape[2], Array.shape[3]
+    def Run(Piece):
+        # pad to a multiple of 16 (reflected), run, cut the padding off again
+        PH, PW = (-Piece.shape[2]) % 16, (-Piece.shape[3]) % 16
+        if PH or PW:
+            Piece = np.pad(Piece, ((0, 0), (0, 0), (0, PH), (0, PW)), mode="reflect")
+        Res = Session.run(None, {Name: Piece})[0]
+        if PH or PW:
+            Sc = Res.shape[2] // Piece.shape[2]
+            Res = Res[:, :, :Res.shape[2] - PH * Sc, :Res.shape[3] - PW * Sc]
+        return Res
+
     if Tile <= 0 or (H <= Tile and W <= Tile):
-        return np.clip(Session.run(None, {Name: Array})[0], 0, 1)
+        return np.clip(Run(Array), 0, 1)
     Pad = 16
     Padded = np.pad(Array, ((0, 0), (0, 0), (Pad, Pad), (Pad, Pad)), mode="reflect")
     Out = None
@@ -3190,7 +3568,7 @@ def OnnxRun(Session, Array, Tile):
         for X in range(0, W, Tile):
             Y1, X1 = min(Y + Tile, H), min(X + Tile, W)
             Piece = np.ascontiguousarray(Padded[:, :, Y:Y1 + 2 * Pad, X:X1 + 2 * Pad])
-            Res = Session.run(None, {Name: Piece})[0]
+            Res = Run(Piece)
             S = Res.shape[2] // Piece.shape[2]
             if Out is None:
                 Out = np.zeros((1, 3, H * S, W * S), np.float32)
@@ -3333,7 +3711,12 @@ if RepairModel or AiModel:
     Rgb = core.resize.Bicubic(Clip, format=vs.RGBS, matrix_in_s=Cfg["matrix"], range_in_s="limited")
     if RepairModel:
         Session = OnnxLoad(RepairModel, Provider)
-        Rgb = OnnxApply(Rgb, Session, OnnxScale(Session), Tile)
+        Plain = Rgb
+        for Pass in range(max(1, int(Cfg.get("repair_passes", 1)))):
+            Rgb = OnnxApply(Rgb, Session, OnnxScale(Session), Tile)
+        Mix = max(0, min(100, int(Cfg.get("repair_mix", 100))))
+        if Mix < 100 and Rgb.width == Plain.width:      # the strength: Mix percent repaired picture, the rest the original
+            Rgb = core.std.Merge(Plain, Rgb, weight=Mix / 100.0)
     if AiModel and Cfg["upscale"]:
         Session = OnnxLoad(AiModel, Provider)
         Rgb = OnnxApply(Rgb, Session, OnnxScale(Session), Tile)
@@ -3375,8 +3758,9 @@ if __name__ == "__main__":
     P.add_argument("--no-crop", action="store_true"); P.add_argument("--height", type=int, default=1080)
     P.set_defaults(func=CmdProbe)
     P = Sub.add_parser("ifo"); P.add_argument("file"); P.set_defaults(func=CmdIfo)
+    P = Sub.add_parser("admap"); P.add_argument("ifo"); P.add_argument("dir"); P.add_argument("out"); P.set_defaults(func=CmdAdmap)
     P = Sub.add_parser("vobscan"); P.add_argument("files", nargs="+"); P.set_defaults(func=CmdVobscan)
-    P = Sub.add_parser("pick"); P.add_argument("video"); P.add_argument("duration"); P.set_defaults(func=CmdPick)
+    P = Sub.add_parser("pick"); P.add_argument("video"); P.add_argument("duration"); P.add_argument("count", nargs="?", default=1); P.set_defaults(func=CmdPick)
     P = Sub.add_parser("vpy"); P.add_argument("cfg"); P.add_argument("out"); P.set_defaults(func=CmdVpy)
     Parsed = Parser.parse_args()
     Parsed.func(Parsed)
