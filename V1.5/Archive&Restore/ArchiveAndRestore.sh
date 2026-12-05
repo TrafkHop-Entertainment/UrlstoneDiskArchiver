@@ -101,7 +101,8 @@ ProbeKey=""
 
 # Settings (remembered in the config file)
 Scaler="anime-clean"   # anime-clean, anime, real-smooth, real, classic (Spline36) or none
-Repair="strong"        # AI repair of artifacts before the upscaling: off, light, strong or strong2
+Repair="strong65"      # strong AI repair of artifacts before the upscaling: off, strong85, strong65, strong45 or strong2
+RepairLight="on"       # a light AI repair in front of it (DeJPEG v2): on or off
 Height=1080
 Denoise="normal"       # off, normal or strong
 Spots="on"
@@ -121,6 +122,8 @@ SpotsValue=400
 LiveView="on"
 LiveAudio="off"
 PreviewCount=1
+PreviewClip="off"
+PresetUsed=0
 KeepPreviews=false
 ColorTags="auto"
 Container="mkv"
@@ -132,8 +135,9 @@ AiTile=256
 Upscale=true
 AiModel=""
 RepairModel=""
+LightModel=""
 SettingNames=(Scaler Repair Height Denoise Spots Rainbow KeepBorders Deint DoubleRate Codec Crf Preset KeepTemp Overwrite
-              DenoiseValue ChromaPercent SpotsValue LiveView LiveAudio PreviewCount KeepPreviews ColorTags Container
+              DenoiseValue ChromaPercent SpotsValue LiveView LiveAudio RepairLight PreviewCount PreviewClip KeepPreviews ColorTags Container
               RescueRetries StallMinutes AiProvider AiTile)
 
 # Values reported by the probe step for the current title
@@ -288,13 +292,13 @@ SetConfig() {
 }
 
 SetDefaultSettings() {
-    Scaler="anime-clean"; Repair="strong"; Height=1080; Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false
+    Scaler="anime-clean"; Repair="strong65"; RepairLight="on"; Height=1080; Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false
     Deint="auto"; DoubleRate=false; Codec="x265"; Crf=18; Preset="slow"; KeepTemp=false; Overwrite=false
     SetDefaultAdvanced
 }
 
 SetDefaultAdvanced() {
-    DenoiseValue=0; ChromaPercent=70; SpotsValue=400; LiveView="on"; LiveAudio="off"; PreviewCount=1; KeepPreviews=false
+    DenoiseValue=0; ChromaPercent=70; SpotsValue=400; LiveView="on"; LiveAudio="off"; PreviewCount=1; PreviewClip="off"; KeepPreviews=false
     ColorTags="auto"; Container="mkv"; RescueRetries=3; StallMinutes=3; AiProvider="auto"; AiTile=256
 }
 
@@ -305,7 +309,10 @@ LoadSettings() {
         Value=$(GetConfig "$Name")
         [[ -n $Value ]] && printf -v "$Name" '%s' "$Value"
     done
-    [[ $Repair == gentle ]] && Repair=strong            # gentle is gone: strong is better and takes as long
+    case $Repair in                                      # older names of the repair levels
+        gentle|medium) Repair=strong65 ;; strong|strong100) Repair=strong85 ;; weak) Repair=strong45 ;;
+        light) Repair=off; RepairLight=on ;;
+    esac
     [[ $Scaler == real-fast ]] && Scaler=classic        # real-fast is gone: classic does the same
     [[ $Denoise == light ]] && Denoise=normal
     ApplyScaler
@@ -320,22 +327,25 @@ SaveSettings() {
 # ApplyScaler  -> sets Upscale, AiModel and RepairModel from the settings
 ApplyScaler() {
     local M="$DataDir/models"
-    Upscale=true; AiModel=""; RepairModel=""; RepairPasses=1; RepairMix=100
+    Upscale=true; AiModel=""; RepairModel=""; LightModel=""; RepairPasses=1; RepairMix=100
     case $Scaler in
         none)        Upscale=false ;;
         anime)       AiModel="$M/realesrgan/RealESRGANv2-animevideo-xsx2.onnx" ;;
         anime-clean) AiModel="$M/realesrgan/realesr-animevideov3.onnx" ;;
+        anime6b)     AiModel="$M/realesrgan/RealESRGAN_x4plus_anime_6B.onnx" ;;
+        x4plus)      AiModel="$M/realesrgan/RealESRGAN_x4plus.onnx" ;;
+        general)     AiModel="$M/realesrgan/realesr-general-x4v3.onnx" ;;
         real)        AiModel="$M/swinir/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x2_GAN.onnx" ;;
         real-smooth) AiModel="$M/swinir/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x2_PSNR.onnx" ;;
     esac
+    local Swin="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"
     case $Repair in
-        light)  RepairModel="$M/dejpeg/dejpeg-v2.onnx" ;;
-        strong2) RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairPasses=2 ;;
-        strong)  RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairMix=90 ;;
-        strong100) RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx" ;;
-        medium)  RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairMix=70 ;;
-        weak)    RepairModel="$M/swinir/006_colorCAR_DFWB_s126w7_SwinIR-M_jpeg20.onnx"; RepairMix=50 ;;
+        strong85) RepairModel=$Swin; RepairMix=85 ;;
+        strong65) RepairModel=$Swin; RepairMix=65 ;;
+        strong45) RepairModel=$Swin; RepairMix=45 ;;
+        strong2)  RepairModel=$Swin; RepairPasses=2 ;;
     esac
+    [[ $RepairLight == on ]] && LightModel="$M/dejpeg/dejpeg-v2.onnx"
 }
 
 SettingsSummary() {
@@ -344,21 +354,24 @@ SettingsSummary() {
     case $Scaler in
         anime)       UpText="AI for anime, sharp (RealESRGAN animevideo), ${Height}p" ;;
         anime-clean) UpText="AI for anime, clean (realesr-animevideov3), ${Height}p" ;;
+        anime6b)     UpText="AI for anime, big (Real-ESRGAN x4plus anime 6B), ${Height}p" ;;
+        x4plus)      UpText="AI general, big (Real-ESRGAN x4plus), ${Height}p" ;;
+        general)     UpText="AI general, small (Real-ESRGAN general v3), ${Height}p" ;;
         real)        UpText="AI for real footage, detailed (SwinIR real-SR GAN), ${Height}p" ;;
         real-smooth) UpText="AI for real footage, smooth (SwinIR real-SR PSNR), ${Height}p" ;;
         classic)     UpText="classic Spline36 resize, ${Height}p" ;;
         none)        UpText="not enlarged, original size" ;;
     esac
+    local Strg=""
     case $Repair in
-        light)   Fix="AI repair of artifacts, light (DeJPEG v2)" ;;
-        strong)  Fix="AI repair of artifacts (halos, ringing, blotches), strong (90 percent)" ;;
-        strong100) Fix="AI repair of artifacts, full strength (100 percent)" ;;
-        medium)  Fix="AI repair of artifacts, medium (70 percent)" ;;
-        weak)    Fix="AI repair of artifacts, weak (50 percent)" ;;
-        strong2) Fix="AI repair of artifacts, strongest (strong repair twice)" ;;
-        *)       Fix="no AI repair" ;;
+        strong85) Strg="strong, 85 percent" ;; strong65) Strg="strong, 65 percent" ;; strong45) Strg="strong, 45 percent" ;;
+        strong2)  Strg="strongest (strong repair twice)" ;;
     esac
-    for Item in "$AiModel" "$RepairModel"; do
+    if [[ -n $Strg && $RepairLight == on ]]; then Fix="AI repair of artifacts: light (DeJPEG v2), then $Strg"
+    elif [[ -n $Strg ]]; then Fix="AI repair of artifacts (halos, ringing, blotches): $Strg"
+    elif [[ $RepairLight == on ]]; then Fix="AI repair of artifacts: light (DeJPEG v2)"
+    else Fix="no AI repair"; fi
+    for Item in "$AiModel" "$LightModel" "$RepairModel"; do
         [[ -n $Item && ! -f $Item ]] && { UpText+="   (model not downloaded yet)"; break; }
     done
     [[ $Denoise == off ]] && Clean+="noise off" || Clean+="noise on"
@@ -366,7 +379,7 @@ SettingsSummary() {
     [[ $KeepBorders == true ]] && Border="kept"
     printf '  Repair       : %s\n' "$Fix"
     printf '  Upscaling    : %s\n' "$UpText"
-    [[ -n $AiDeviceNote && ( -n $AiModel || -n $RepairModel ) ]] && printf '  AI device    : %s\n' "$AiDeviceNote"
+    [[ -n $AiDeviceNote && ( -n $AiModel || -n $LightModel || -n $RepairModel ) ]] && printf '  AI device    : %s\n' "$AiDeviceNote"
     printf '  Cleaning     : %s\n' "$Clean"
     printf '  Fields       : %s%s    Black borders: %s\n' "$Deint" "$([[ $DoubleRate == true ]] && echo ' (true interlace to 50 fps)')" "$Border"
     printf '  Audio        : unchanged\n'
@@ -547,15 +560,17 @@ AskYesNo() {
 
 # QuickSetup  -> offers the tested combinations; Esc keeps the current settings
 QuickSetup() {
-    MenuHelp=("Clean AI upscaler, strong AI repair, noise removal, dropouts, rainbows, black borders cut. The combination that tested best with a 1990s anime." \
-              "No AI repair (it smooths real footage), the smooth AI upscaler and a strong noise remover." \
-              "A light AI repair instead of the strong noise remover, with the smooth AI upscaler." \
+    PresetUsed=0
+    MenuHelp=("Deinterlacing and field repair, light noise remover, dropouts, rainbows, light AI repair plus the strong AI repair at 65 percent, black borders cut, the clean AI upscaler (change it to Anime 6B or 'do not enlarge' as you like)." \
+              "The same for real footage, with the smooth AI upscaler (or none, as you like)." \
+              "Real footage without AI repair: the strong noise remover instead." \
               "Go through every question with your current settings.")
-    Menu "Start from a recommended setup?" "Anime (recommended for drawn material)" "Real footage: strong noise remover" "Real footage: light AI repair" "No, choose everything myself" || return 0
+    Menu "Start from a recommended setup?" "Anime (recommended for drawn material)" "Real footage (recommended)" "Real footage: strong noise remover instead of AI repair" "No, choose everything myself" || return 0
+    (( MenuChoice < 3 )) && PresetUsed=1
     case $MenuChoice in
-        0) Scaler="anime-clean"; Repair="strong"; Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
-        1) Scaler="real-smooth"; Repair="off";    Denoise="strong"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
-        2) Scaler="real-smooth"; Repair="light";  Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
+        0) Scaler="anime-clean"; Repair="strong65"; RepairLight="on";  Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
+        1) Scaler="real-smooth"; Repair="strong65"; RepairLight="on";  Denoise="normal"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
+        2) Scaler="real-smooth"; Repair="off";      RepairLight="off"; Denoise="strong"; Spots="on"; Rainbow="decross"; KeepBorders=false; Deint="auto" ;;
     esac
     ApplyScaler
 }
@@ -564,19 +579,25 @@ CustomizeSettings() {
     QuickSetup
     PickOption Scaler "How should the picture be enlarged? A DVD is only 720x576 pixels." \
         "anime-clean|AI for anime and cartoons, clean (recommended for anime)|The best result in tests with a 1990s anime: it keeps the soft look of the original and cleans it, instead of sharpening the blur of the source. Far away details can lose a little. Fast." \
+        "anime6b|AI for anime, big model (Real-ESRGAN anime 6B, to test)|A larger anime network from the Real-ESRGAN project (4x, scaled down to your size). Heavier than the clean one and untested here, so compare it in the comparison lab. About 18 MB to download." \
         "real-smooth|AI for real footage, smooth (recommended for real footage)|SwinIR real-world super-resolution, trained for fidelity. A little less detail than the detailed one, but the brightness is exactly right. Slow." \
         "real|AI for real footage, detailed|Slightly more detail than the smooth one, but shadows get a little darker and highlights a little brighter. Slow." \
+        "x4plus|AI general, big (Real-ESRGAN x4plus, to test)|The standard Real-ESRGAN model for photos (23 blocks, 67 MB). Made for real footage, not for anime. Heavy and slow. Compare it with the SwinIR choices in the comparison lab." \
+        "general|AI general, small (Real-ESRGAN general v3, to test)|A small, fast general model (5 MB, 4x scaled down to your size) for photos and videos, with some denoising built in. Quick to try." \
         "anime|AI for anime and cartoons, sharp (much worse)|Sharpens everything for no reason: the picture becomes too sharp and loses details and colors. Only kept for comparison." \
         "classic|Classic resize (Spline36)|No AI: every new pixel is a smooth blend of the 6x6 nearest old pixels. Very fast and runs on any computer, but nothing is repaired: the picture just becomes bigger and softer." \
         "none|Do not enlarge|Keep 720x576. Only the repair and cleaning steps are applied; your player does the enlarging." || return 1
-    PickOption Repair "AI repair of artifacts (halos, ringing, blotches, stray marks), before the enlarging" \
-        "strong|Strong (recommended)|Repairs the noise and almost all halos and keeps the colors. 90 percent of the AI repair go into the picture, so a few more fine details survive than at full strength. Best result in tests with anime and with the puppet film Robbi Tobbi; on other real footage it can smooth too much. It costs a lot of time." \
-        "strong100|Full strength (100 percent)|The AI repair without any mixing. The most thorough, but it sometimes takes away a little too much detail." \
-        "medium|Medium (70 percent)|70 percent of the AI repair, the rest stays as in the original. Weaker, keeps more detail, leaves some halos. For testing." \
-        "weak|Weak (50 percent)|Half of the AI repair, half the original. For testing." \
-        "strong2|Strongest (strong repair twice)|Runs the strong repair two times. In tests it was too strong on the puppet film, so it is only meant for anime. Doubles the time of the repair." \
-        "light|Light (for real footage)|A small network (DeJPEG v2). On real footage it removes a little and at most makes the picture slightly blurrier, which is better than the strong one there. It was built for JPEG blocks, so it can also take away fine details." \
-        "off|Off|No AI repair. On real footage a strong denoiser alone is often the better choice." || return 1
+    if (( ! PresetUsed )); then
+    PickOption RepairLight "Light AI repair (first step of the AI repair)" \
+        "on|On (recommended)|A small network (DeJPEG v2) that takes away a part of the artifacts and keeps the details. Cheap. It runs first, the strong repair works on its result." \
+        "off|Off|Skip the light repair." || return 1
+    PickOption Repair "Strong AI repair of artifacts (halos, ringing, blotches, stray marks). The percentage is the share of the repaired picture in the result; the rest stays as on the disc." \
+        "strong65|65 percent (recommended)|A good mix of removing artifacts and keeping details. Costs a lot of time." \
+        "strong85|85 percent|Removes more, but sometimes takes a little too much detail away." \
+        "strong45|45 percent|Keeps more detail and leaves some artifacts." \
+        "strong2|Strongest (strong repair twice)|Too strong on the puppet film in tests, meant for anime only. Doubles the time of the repair." \
+        "off|Off|No strong AI repair. On real footage a strong noise remover alone can be the better choice." || return 1
+    fi
     if [[ $Scaler != none ]]; then
         PickOption Height "Target height (the width follows the real picture shape, 4:3 stays 4:3)" \
             "720|720p|Small files, fast." \
@@ -584,6 +605,7 @@ CustomizeSettings() {
             "1440|1440p|Larger files, slower. A DVD has hardly more detail to show." \
             "2160|2160p - 4K|Very large files, very slow. Only useful on a 4K screen." || return 1
     fi
+    if (( ! PresetUsed )); then
     PickOption Denoise "Remove noise and grain" \
         "normal|On (recommended for anime)|Every frame is compared with the frames before and after it, and what flickers randomly is averaged away. Light and safe: on anime it is enough, a stronger level showed no visible gain." \
         "strong|Strong (for real footage)|A much stronger version for real footage, where it smooths grain and noise like a repair would. On fast movement and on small, low-contrast things (a shoe on a floor) it can make them fainter, so check a busy scene." \
@@ -601,7 +623,8 @@ CustomizeSettings() {
         "false|On (recommended)|Finds black bars at the edges and cuts them off, so the picture fills the frame." \
         "true|Off|Leave the picture exactly as it is on the disc." || return 1
     ApplyScaler
-    if [[ -n $AiModel || -n $RepairModel ]]; then
+    fi
+    if [[ -n $AiModel || -n $LightModel || -n $RepairModel ]]; then
         if EnsureScaler; then CheckAiDevice; else Pause; fi
     fi
     return 0
@@ -614,6 +637,22 @@ DownloadScaler() {
     local Url Name Total Tmp Want
     HasCmd curl || { Fail "curl is needed for the download."; Pause; return 1; }
     case $1 in
+        x4plus|general)
+                if [[ $1 == x4plus ]]; then File=RealESRGAN_x4plus.onnx; Total=67051616; else File=realesr-general-x4v3.onnx; Total=4866394; fi
+                Url=https://github.com/ketaevweb/ai-video-enhancer/releases/download/models-v1/$File
+                Tmp="$TempRoot/$File"; mkdir -p "$DataDir/models/realesrgan"
+                WatchLabel="Downloading $File"; WatchTotal=$Total
+                if RunWatched "$Tmp" "$TempRoot/download.log" curl -fsSL --connect-timeout 20 -o "$Tmp" "$Url" && [[ $(stat -c %s "$Tmp" 2>/dev/null || echo 0) -gt 1000000 ]]; then
+                    mv -f "$Tmp" "$DataDir/models/realesrgan/$File"; return 0
+                fi
+                Fail "The download of $File failed."; rm -f "$Tmp"; Pause; return 1 ;;
+        anime6b) Url=https://huggingface.co/relax123666/clearpic-models/resolve/main/RealESRGAN_x4plus_anime_6B.onnx
+                Tmp="$TempRoot/RealESRGAN_x4plus_anime_6B.onnx"; mkdir -p "$DataDir/models/realesrgan"
+                WatchLabel="Downloading the anime 6B model"; WatchTotal=18000000
+                if RunWatched "$Tmp" "$TempRoot/download.log" curl -fsSL --connect-timeout 20 -o "$Tmp" "$Url" && [[ $(stat -c %s "$Tmp" 2>/dev/null || echo 0) -gt 10000000 ]]; then
+                    mv -f "$Tmp" "$DataDir/models/realesrgan/RealESRGAN_x4plus_anime_6B.onnx"; return 0
+                fi
+                Fail "The download failed (it comes from huggingface.co/relax123666/clearpic-models)."; rm -f "$Tmp"; Pause; return 1 ;;
         dejpeg) Url=https://github.com/Miosp/dejpeg/releases/download/v2.0.0/dejpeg-v2.onnx
                 Tmp="$TempRoot/dejpeg-v2.onnx"; mkdir -p "$DataDir/models/dejpeg"
                 WatchLabel="Downloading the light repair model"; WatchTotal=15376612
@@ -662,16 +701,19 @@ with tempfile.TemporaryDirectory() as Tmp:
 EnsureScaler() {
     local Item Packs=() Pack Size=0 Missing=0
     ApplyScaler
-    [[ -z $AiModel && -z $RepairModel ]] && return 0
+    [[ -z $AiModel && -z $LightModel && -z $RepairModel ]] && return 0
     if ! "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then InstallAi; fi
     if ! "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then
         Warn "The AI runtime is missing, so AI is switched off (classic resize, no repair)."
-        Scaler=classic; Repair=off; ApplyScaler; return 1
+        Scaler=classic; Repair=off; RepairLight=off; ApplyScaler; return 1
     fi
-    for Item in "$AiModel" "$RepairModel"; do
+    for Item in "$AiModel" "$LightModel" "$RepairModel"; do
         [[ -z $Item || -f $Item ]] && continue
         Missing=1
         case $Item in
+            */RealESRGAN_x4plus.onnx) Pack=x4plus; [[ " ${Packs[*]} " == *" x4plus "* ]] || { Packs+=(x4plus); Size=$(( Size + 70 )); } ;;
+            */realesr-general-x4v3.onnx) Pack=general; [[ " ${Packs[*]} " == *" general "* ]] || { Packs+=(general); Size=$(( Size + 5 )); } ;;
+            */RealESRGAN_x4plus_anime_6B.onnx) Pack=anime6b; [[ " ${Packs[*]} " == *" anime6b "* ]] || { Packs+=(anime6b); Size=$(( Size + 20 )); } ;;
             */dejpeg/*) Pack=dejpeg;  [[ " ${Packs[*]} " == *" dejpeg "* ]] || { Packs+=(dejpeg);  Size=$(( Size + 15 )); } ;;
             */swinir/*) Pack=swinir;  [[ " ${Packs[*]} " == *" swinir "* ]] || { Packs+=(swinir);  Size=$(( Size + 1100 )); } ;;
             *)          Pack=models;  [[ " ${Packs[*]} " == *" models "* ]] || { Packs+=(models);  Size=$(( Size + 850 )); } ;;
@@ -682,10 +724,10 @@ EnsureScaler() {
             for Pack in "${Packs[@]}"; do DownloadScaler "$Pack"; done
         fi
     fi
-    for Item in "$AiModel" "$RepairModel"; do
+    for Item in "$AiModel" "$LightModel" "$RepairModel"; do
         if [[ -n $Item && ! -f $Item ]]; then
             Warn "An AI model is missing, so AI is switched off (classic resize, no repair)."
-            Scaler=classic; Repair=off; ApplyScaler; return 1
+            Scaler=classic; Repair=off; RepairLight=off; ApplyScaler; return 1
         fi
     done
     return 0
@@ -699,8 +741,8 @@ BenchScaler() {
     local Item Total=0 Device="" Result Dev Sec Avail Hours Key Out="$TempRoot/bench.out" Pid Rc Tick=0 N=0 Count=0 Start Skipped=0 Slow=0 Frames=34500 Reason UpT=0 RepT=0 Detail=""
     local KeyTimeout=0.25
     ApplyScaler
-    Key="$AiModel|$RepairModel|$AiProvider|$AiTile"
-    for Item in "$AiModel" "$RepairModel"; do [[ -n $Item && -f $Item ]] && Count=$(( Count + 1 )); done
+    Key="$AiModel|$LightModel|$RepairModel|$AiProvider|$AiTile"
+    for Item in "$AiModel" "$LightModel" "$RepairModel"; do [[ -n $Item && -f $Item ]] && Count=$(( Count + 1 )); done
     (( Count )) || { AiSlow=0; AiNote=""; AiDeviceNote=""; return 0; }
     [[ $Key == "$BenchKey" ]] && return 0
     AiSlow=0; AiNote=""; AiDeviceNote=""; AiHint=""
@@ -732,7 +774,7 @@ if S.get_providers()[0] != "CPUExecutionProvider":
 print(S.get_providers()[0].replace("ExecutionProvider", ""), "%.3f" % Frame, ",".join(P.replace("ExecutionProvider", "") for P in Avail))
 ARBENCHEOF
     TtyQuiet
-    for Item in "$AiModel" "$RepairModel"; do
+    for Item in "$AiModel" "$LightModel" "$RepairModel"; do
         [[ -n $Item && -f $Item ]] || continue
         N=$(( N + 1 )); : > "$Out"
         timeout "$BenchLimit" "$PyBin" "$TempRoot/bench.py" "$Item" "$AiProvider" "$AiTile" > "$Out" 2> "$TempRoot/bench.err" </dev/null &
@@ -804,6 +846,7 @@ AdvancedItems=(
     "Live window while encoding|LiveView|pick:on,off|A window opens when a title starts and shows EVERY finished picture: the original (Q) and the restored one (E) of the same moment. It needs a desktop session and costs a little speed. Esc or X closes it."
     "Live sound (just for fun)|LiveAudio|pick:off,on|Plays the sound of the original together with the live pictures: every picture plays the slice of sound that belongs to it. At a few pictures per second this sounds like a broken record, but it is exactly in step with the pictures. Needs the live window and a sound card."
     "Pictures per title in the preview|PreviewCount|num:1:8|How many different moments of a title the preview and the comparison lab show (before and after each). The moments are spread evenly over the title, each one a sharp, well lit picture."
+    "Preview as video clips (length in seconds)|PreviewClip|pick:off,30,15,10,5|off shows single pictures. A number renders clips of that length instead (one per moment, see the number of pictures above): the original on the left, the restored video on the right, with sound, opened in mpv, VLC or ffplay. Short clips are quick, a 30 second clip can take many minutes with the AI repair."
     "Keep the preview pictures|KeepPreviews|pick:false,true|false deletes the comparison pictures after you looked at them (they can be 100 MB or more). true saves them next to the results."
     "Keep temporary files after each disc|KeepTemp|pick:false,true|true keeps the extracted titles so running the same disc again skips the extraction. Needs a lot of space."
     "Existing results|Overwrite|pick:false,true|false skips episodes that already exist. true makes them again."
@@ -944,7 +987,7 @@ ARCHECKEOF
         NeedPy=1
     fi
     ApplyScaler
-    [[ -n $AiModel || -n $RepairModel ]] || return 0
+    [[ -n $AiModel || -n $LightModel || -n $RepairModel ]] || return 0
     if "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then
         Say "  ok       AI runtime (onnxruntime, py7zr)"
     else
@@ -2200,7 +2243,7 @@ ExtractTitle() {
 # WriteJob <source> <job file> [plain]  -> settings of the current title as JSON for VapourSynth.
 # "plain" switches every cleaning filter off (used for the "before" preview).
 WriteJob() {
-    local Src=$1 Dst=$2 Plain=${3:-} Strength=0 Chroma=0 Spot=0 Matrix="470bg" Rain=$Rainbow Model="" Fix="" Item
+    local Src=$1 Dst=$2 Plain=${3:-} Strength=0 Chroma=0 Spot=0 Matrix="470bg" Rain=$Rainbow Model="" Fix="" Light="" Item
     ApplyScaler
     case $Denoise in normal) Strength=130 ;; strong) Strength=800 ;; esac
     (( Strength > 0 && DenoiseValue > 0 )) && Strength=$DenoiseValue
@@ -2211,17 +2254,17 @@ WriteJob() {
         Strength=0; Chroma=0; Spot=0; Rain="off"
     else
         # never fall back to a simpler method without saying so
-        for Item in "$AiModel" "$RepairModel"; do
+        for Item in "$AiModel" "$LightModel" "$RepairModel"; do
             [[ -z $Item || -f $Item ]] || { printf 'The AI model is missing: %s\n' "$Item" >> "$RestoreLog"; return 1; }
         done
-        Model=$AiModel; Fix=$RepairModel
+        Model=$AiModel; Fix=$RepairModel; Light=$LightModel
     fi
     cat > "$Dst" <<JOBEOF
 {"src": "$Src", "tff": $Tff, "field_mode": "$FieldMode", "double_rate": $DoubleRate,
  "crop": [$CropLeft, $CropRight, $CropTop, $CropBottom], "spots": $Spot, "denoise": $Strength,
  "denoise_chroma": $Chroma, "rainbow": "$Rain", "dar": $Dar,
  "ai_model": "$Model", "repair_model": "$Fix", "ai_provider": "$AiProvider", "ai_tile": $AiTile,
- "repair_passes": $RepairPasses, "repair_mix": $RepairMix,
+ "light_model": "$Light", "repair_passes": $RepairPasses, "repair_mix": $RepairMix,
  "upscale": $Upscale, "matrix": "$Matrix",
  "out": [$OutWidth, $OutHeight]}
 JOBEOF
@@ -2345,7 +2388,7 @@ EncodeEpisode() {
         LiveH=$(awk -v W="$LiveW" -v D="$Dar" 'BEGIN { h = int(W / D / 2 + 0.5) * 2; if (h < 2) h = 2; print h }')
         LiveMatrix=bt601; [[ $Upscale == true ]] && LiveMatrix=bt709
         # with AI every picture takes long, so every one is shown; without AI it is fast, so only every 4th one
-        [[ -n $AiModel || -n $RepairModel ]] || LiveEvery=4
+        [[ -n $AiModel || -n $LightModel || -n $RepairModel ]] || LiveEvery=4
         LiveSel=""; (( LiveEvery > 1 )) && LiveSel=",select=not(mod(n\\,$LiveEvery))"
         if [[ $LiveAudio == on ]]; then
             LiveAudioFile="$LiveDir/audio.wav"
@@ -2633,7 +2676,7 @@ RenderFrame() {
 ScalerName() {
     case $1 in
         anime) echo "AI anime sharp" ;; anime-clean) echo "AI anime clean" ;; real) echo "AI real detailed" ;;
-        real-smooth) echo "AI real smooth" ;; classic) echo "Classic Spline36" ;;
+        real-smooth) echo "AI real smooth" ;; anime6b) echo "AI anime 6B" ;; x4plus) echo "AI general big (x4plus)" ;; general) echo "AI general small (v3)" ;; classic) echo "Classic Spline36" ;;
         *) echo "Not enlarged" ;;
     esac
 }
@@ -2641,12 +2684,14 @@ ScalerName() {
 # ScalerReady <scaler>  -> 0 when its model is on this computer
 ScalerReady() { ( Scaler=$1; ApplyScaler; [[ -f $AiModel ]] ); }
 RepairReady() { ( Repair=$1; ApplyScaler; [[ -f $RepairModel ]] ); }
+LightReady() { ( RepairLight=on; ApplyScaler; [[ -f $LightModel ]] ); }
 
 # ModelsMissing  -> 0 when at least one AI model of the whole catalog is not on this computer
 ModelsMissing() {
     local S R
-    for S in anime anime-clean real real-smooth; do ScalerReady "$S" || return 0; done
-    for R in light strong strong2; do RepairReady "$R" || return 0; done
+    for S in anime anime-clean anime6b real real-smooth x4plus general; do ScalerReady "$S" || return 0; done
+    LightReady || return 0
+    for R in strong65 strong2; do RepairReady "$R" || return 0; done
     return 1
 }
 
@@ -2718,6 +2763,10 @@ FinishPreview() {
 }
 
 PreparePreview() {
+    if [[ $PreviewClip != off ]]; then
+        rm -rf "$WorkDir/preview"; mkdir -p "$WorkDir/preview/tiles" "$WorkDir/preview/clips"
+        return 0
+    fi
     if ! PictureWindowWanted; then
         Header
         Warn "Pictures are shown in their own window and need a desktop session. None was found here."
@@ -2730,8 +2779,66 @@ PreparePreview() {
 
 # PreviewTitles  -> one picture per selected title: original next to restored
 # PreviewTitles  -> one picture per selected title: original (Q) and restored (E)
+# RenderClipPair <title> <second> <length> <result>  -> a clip with the original on the left and the restored video on
+# the right (same moment, with the sound of the original). Shows the progress; Esc or X cancels (returns 1).
+RenderClipPair() {
+    local Ix=$1 T=$2 Len=$3 Out=$4 Dir="$WorkDir/preview" Json Vpy Prog Rest Rate Start First Count Pid Pct Us Tick=0 Begin=$SECONDS M W H CW CH
+    local KeyTimeout=0.5
+    Json="$Dir/tiles/clip_$Ix.json"; Vpy="${Json%.json}.vpy"; Prog="$Dir/tiles/clip_$Ix.progress"; Rest="$Dir/tiles/clip_$Ix.mkv"
+    # shellcheck disable=SC1090
+    source "$WorkDir/T$Ix.meta"
+    Rate=$(OutputFps)
+    Start=$(awk -v T="$T" -v L="$Len" -v D="${Duration%.*}" 'BEGIN { s = T - L / 2; if (s + L > D) s = D - L; if (s < 0) s = 0; printf "%.2f", s }')
+    First=$(awk -v S="$Start" -v R="$Rate" 'BEGIN { printf "%d", S * R }')
+    Count=$(awk -v L="$Len" -v R="$Rate" 'BEGIN { printf "%d", L * R }')
+    WriteJob "$WorkDir/T$Ix.src.mkv" "$Json" "" || return 1
+    "$PyBin" "$HelperFile" vpy "$Json" "$Vpy" 2>>"$RestoreLog" || return 1
+    : > "$Prog"; rm -f "$Rest"
+    ( env ARCHIVE_START="$First" ARCHIVE_END="$(( First + Count - 1 ))" "$PyBin" "$Vpy" 2>>"$RestoreLog" |
+        ffmpeg -nostdin -v error -y -progress "$Prog" -f yuv4mpegpipe -i - -c:v libx264 -preset veryfast -crf 14 "$Rest" 2>>"$RestoreLog" ) &
+    Pid=$!; BgPid=$Pid
+    TtyQuiet
+    while kill -0 "$Pid" 2>/dev/null; do
+        Tick=$(( Tick + 1 ))
+        Us=$(grep -a '^out_time_us=' "$Prog" 2>/dev/null | tail -n 1 | cut -d= -f2)
+        Pct=$(awk -v U="${Us:-0}" -v L="$Len" 'BEGIN { p = U / 1000000 / L * 100; if (p < 0) p = 0; if (p > 100) p = 100; printf "%d", p }')
+        printf '\r\e[K  %s Clip at %s s, %s s long: %s percent, %s s elapsed.   Esc or X cancels.' "${Spin[Tick % ${#Spin[@]}]}" "$T" "$Len" "$Pct" "$(( SECONDS - Begin ))"
+        ReadKey
+        if [[ $KeyName == Back ]]; then KillTree "$Pid"; wait "$Pid" 2>/dev/null; BgPid=""; printf '\r\e[K'; TtyBack; return 1; fi
+    done
+    wait "$Pid" 2>/dev/null; BgPid=""
+    printf '\r\e[K'; TtyBack
+    [[ -s $Rest ]] || return 1
+    M=$("$PyBin" -c 'import json, sys; print("bt709" if json.load(open(sys.argv[1]))["upscale"] else "bt601")' "$Json" 2>/dev/null || echo bt601)
+    W=960; H=$(awk -v W="$W" -v D="$Dar" 'BEGIN { h = int(W / D / 2 + 0.5) * 2; if (h < 2) h = 2; print h }')
+    CW=$(( SrcWidth - CropLeft - CropRight )); CH=$(( SrcHeight - CropTop - CropBottom ))
+    ffmpeg -nostdin -v error -y -i "$Rest" -ss "$Start" -t "$Len" -i "$WorkDir/T$Ix.src.mkv" \
+        -filter_complex "[0:v]setpts=PTS-STARTPTS,scale=$W:$H:flags=bicubic:in_color_matrix=$M:in_range=limited,format=gbrp[a];[1:v]setpts=PTS-STARTPTS,crop=$CW:$CH:$CropLeft:$CropTop,scale=$W:$H:flags=bicubic:in_color_matrix=bt601,format=gbrp[b];[b][a]hstack,format=yuv420p[v]" \
+        -map "[v]" -map "1:a:0?" -c:v libx264 -preset veryfast -crf 18 -c:a aac -b:a 160k -shortest "$Out" 2>>"$RestoreLog" || return 1
+    [[ -s $Out ]]
+}
+
+# PlayClips <clip>...  -> plays the clips (looping) in the first video player that is installed
+PlayClips() {
+    local Player=""
+    for Player in mpv vlc ffplay; do HasCmd "$Player" && break; Player=""; done
+    Header
+    if [[ -z $Player ]]; then
+        Warn "No video player found (mpv, vlc or ffplay). The clips are here, open them yourself:"
+        printf '     %s\n' "$@"
+        Pause; return 0
+    fi
+    Info "Playing the clips in $Player: the original is on the left, the restored video on the right."
+    case $Player in
+        mpv)    printf '     In mpv: > and < switch the clip, Q closes the player.\n'
+                mpv --loop-playlist=inf --force-window=immediate --title="Archive&Restore preview: original left, restored right" "$@" >/dev/null 2>&1 ;;
+        vlc)    printf '     Close the VLC window when you are done.\n'; vlc --loop "$@" >/dev/null 2>&1 ;;
+        ffplay) printf '     In ffplay: Q closes the window.\n'; ffplay -loop 0 -window_title "Archive&Restore preview" "$1" >/dev/null 2>&1 ;;
+    esac
+}
+
 PreviewTitles() {
-    local Ix T Times=() M=0 Dir="$WorkDir/preview" Items=() N=0
+    local Ix T Times=() M=0 Dir="$WorkDir/preview" Items=() N=0 Clips=() ClipFile
     PreparePreview || return 1
     Header
     printf 'Making the preview pictures...\n\n'
@@ -2744,6 +2851,13 @@ PreviewTitles() {
         (( ${#Times[@]} )) || Times=($(( ${Duration%.*} / 3 )))
         for T in "${Times[@]}"; do
             M=$(( M + 1 ))
+            if [[ $PreviewClip != off ]]; then
+                ClipFile="$Dir/clips/Title${Ix}_${M}_at${T}s.mkv"
+                printf '\r\e[K'
+                if RenderClipPair "$Ix" "$T" "$PreviewClip" "$ClipFile"; then Clips+=("$ClipFile")
+                else Warn "Title $Ix: the clip at $T s was cancelled or could not be made. Details: $RestoreLog"; fi
+                continue
+            fi
             printf '\r\e[K  Title %s (%s of %s): rendering at %s s...' "$Ix" "$N" "${#SelectedTitles[@]}" "$T"
             RenderTile "$Ix" "$T" "$Dir/tiles/Title${Ix}_${M}_original.png" plain Scaler=classic
             RenderTile "$Ix" "$T" "$Dir/tiles/Title${Ix}_${M}_restored.png"
@@ -2755,7 +2869,8 @@ PreviewTitles() {
         done
     done
     printf '\r\e[K'
-    (( ${#Items[@]} )) && ViewPictures "${Items[@]}"
+    if (( ${#Clips[@]} )); then PlayClips "${Clips[@]}"
+    elif (( ${#Items[@]} )); then ViewPictures "${Items[@]}"; fi
     FinishPreview
 }
 
@@ -2767,18 +2882,19 @@ LabAxis() {
     case $1 in
         scalers)
             LabLabels+=("Classic Spline36 + your settings");     LabVars+=("Scaler=classic")
-            for S in anime anime-clean real real-smooth; do
+            for S in anime anime-clean anime6b real real-smooth x4plus general; do
                 ScalerReady "$S" || continue
                 LabLabels+=("$(ScalerName "$S") + your settings"); LabVars+=("Scaler=$S")
             done ;;
         repair)
-            LabLabels+=("No AI repair");                         LabVars+=("Repair=off")
-            RepairReady light   && { LabLabels+=("Light AI repair");     LabVars+=("Repair=light"); }
-            RepairReady strong  && { LabLabels+=("Full strength 100 percent"); LabVars+=("Repair=strong100"); }
-            RepairReady strong  && { LabLabels+=("Strong 90 percent (recommended)"); LabVars+=("Repair=strong"); }
-            RepairReady strong  && { LabLabels+=("Medium 70 percent");   LabVars+=("Repair=medium"); }
-            RepairReady strong  && { LabLabels+=("Weak 50 percent");     LabVars+=("Repair=weak"); }
-            RepairReady strong2 && { LabLabels+=("Strongest AI repair (twice)"); LabVars+=("Repair=strong2"); } ;;
+            LabLabels+=("No AI repair");                          LabVars+=("Repair=off RepairLight=off")
+            LightReady          && { LabLabels+=("Light repair only");        LabVars+=("Repair=off RepairLight=on"); }
+            RepairReady strong65 && { LabLabels+=("Strong 85 percent");       LabVars+=("Repair=strong85 RepairLight=off");
+                                      LabLabels+=("Strong 65 percent");       LabVars+=("Repair=strong65 RepairLight=off");
+                                      LabLabels+=("Strong 45 percent");       LabVars+=("Repair=strong45 RepairLight=off"); }
+            LightReady && RepairReady strong65 && { LabLabels+=("Light + strong 65 percent (recommended)"); LabVars+=("Repair=strong65 RepairLight=on");
+                                      LabLabels+=("Light + strong 45 percent"); LabVars+=("Repair=strong45 RepairLight=on"); }
+            RepairReady strong2 && { LabLabels+=("Strongest (strong twice)"); LabVars+=("Repair=strong2 RepairLight=off"); } ;;
         cleaning)
             LabLabels+=("No cleaning");                          LabVars+=("Denoise=off Spots=off Rainbow=off")
             LabLabels+=("Noise on");                             LabVars+=("Denoise=normal Spots=off Rainbow=off")
@@ -2816,7 +2932,7 @@ CompareLab() {
     LabItems=(); LabMoment=0
     MenuStart=0
     MenuHelp=("CHANGES: only the enlarging method (classic, then every AI upscaler on this computer).\nKEPT as in your settings: AI repair, cleaning, fields, size." \
-              "CHANGES: only the AI repair (none, light, 100, 90, 70 and 50 percent strong, strongest).\nKEPT as in your settings: upscaler, cleaning, fields, size." \
+              "CHANGES: only the AI repair (none, light, strong 85 / 65 / 45 percent, with and without the light one, strongest).\nKEPT as in your settings: upscaler, cleaning, fields, size." \
               "CHANGES: only the cleaning (none, noise on, noise strong, noise + dropouts, noise + dropouts + rainbows).\nKEPT as in your settings: upscaler, AI repair, fields, size." \
               "CHANGES: only how the interlacing is handled (untouched, re-paired, deinterlaced).\nKEPT as in your settings: upscaler, AI repair, cleaning, size." \
               "Runs the four tests above one after the other (four times as long). It does NOT combine them: every picture still changes only one thing.")
@@ -2828,7 +2944,7 @@ CompareLab() {
         if AskYesNo "Not every AI model is on this computer yet, so some pictures would be missing.\n\nDownload all of them now? (about 2 GB; the programs keep only the few files they need)"; then
             "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null || InstallAi
             if "$PyBin" -c "import onnxruntime, py7zr" 2>/dev/null; then
-                Header; DownloadScaler models; DownloadScaler swinir; DownloadScaler dejpeg
+                Header; DownloadScaler models; DownloadScaler swinir; DownloadScaler dejpeg; DownloadScaler anime6b; DownloadScaler x4plus; DownloadScaler general
             fi
         fi
     fi
@@ -3538,12 +3654,44 @@ def OnnxLoad(Path, Provider):
     else:
         Order = [P for P in ("CUDAExecutionProvider", "ROCMExecutionProvider") if P in Available]
     Order = [P for P in Order if P in Available] + ["CPUExecutionProvider"]
-    Session = Ort.InferenceSession(Path, providers=Order)
+    Opts = Ort.SessionOptions()
+    Opts.log_severity_level = 3          # errors only: the ScatterND warnings of SwinIR filled the log with thousands of lines
+    # The graphics card memory: the default arena doubles its blocks and the exhaustive convolution search wants a huge
+    # workspace, which ran a 6 GB card full with two SwinIR models loaded. Ask for what is needed, nothing more.
+    CudaOptions = {"arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC", "cudnn_conv_use_max_workspace": "0"}
+    Tuned = [(P, CudaOptions) if P == "CUDAExecutionProvider" else P for P in Order]
+    try:
+        Session = Ort.InferenceSession(Path, sess_options=Opts, providers=Tuned)
+    except Exception as E:
+        print("AI: the tuned memory settings were refused (%s), using the defaults" % str(E).splitlines()[0][:120], file=sys.stderr, flush=True)
+        Session = Ort.InferenceSession(Path, sess_options=Opts, providers=Order)
     print("AI model %s runs on %s" % (os.path.basename(Path), Session.get_providers()[0]), file=sys.stderr, flush=True)
     return Session
 
 
+TileCap = {}
+
+
 def OnnxRun(Session, Array, Tile):
+    # Runs the model. When the graphics card runs out of memory the tiles are made smaller and the frame is done again;
+    # the smaller size is kept for all following frames of this model.
+    import sys
+    Cap = TileCap.get(id(Session))
+    if Cap:
+        Tile = Cap if Tile <= 0 else min(Tile, Cap)
+    while True:
+        try:
+            return OnnxRunOnce(Session, Array, Tile)
+        except Exception as E:
+            Msg = str(E)
+            if ("allocate" not in Msg and "memory" not in Msg.lower()) or (0 < Tile <= 64):
+                raise
+            Tile = 256 if Tile <= 0 else max(64, Tile // 2)
+            TileCap[id(Session)] = Tile
+            print("AI: out of graphics memory, working in tiles of %d from now on" % Tile, file=sys.stderr, flush=True)
+
+
+def OnnxRunOnce(Session, Array, Tile):
     # Array has the shape 1 x 3 x H x W (float32, 0..1). Large frames are processed in padded tiles.
     import numpy as np
     Name = Session.get_inputs()[0].name
@@ -3703,12 +3851,16 @@ if Cfg["denoise"] > 0:
 #    exactly as it is on the disc (nothing is resized before them); a single resize at the end brings the
 #    result to the target size, the true aspect ratio and the 709 colors.
 RepairModel = Cfg.get("repair_model") or ""
+LightModel = Cfg.get("light_model") or ""
 AiModel = Cfg.get("ai_model") or ""
 Provider = Cfg.get("ai_provider", "auto")
 Tile = Cfg.get("ai_tile", 256)
 Rgb = None
-if RepairModel or AiModel:
+if RepairModel or AiModel or LightModel:
     Rgb = core.resize.Bicubic(Clip, format=vs.RGBS, matrix_in_s=Cfg["matrix"], range_in_s="limited")
+    if LightModel:                                  # first the light repair, the strong one works on its result
+        Session = OnnxLoad(LightModel, Provider)
+        Rgb = OnnxApply(Rgb, Session, OnnxScale(Session), Tile)
     if RepairModel:
         Session = OnnxLoad(RepairModel, Provider)
         Plain = Rgb
