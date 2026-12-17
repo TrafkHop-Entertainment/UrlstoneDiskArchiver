@@ -122,6 +122,7 @@ SpotsValue=400
 LiveView="on"
 LiveAudio="off"
 PreviewCount=1
+CutBottom="auto"
 PreviewClip="off"
 PresetUsed=0
 KeepPreviews=false
@@ -137,7 +138,7 @@ AiModel=""
 RepairModel=""
 LightModel=""
 SettingNames=(Scaler Repair Height Denoise Spots Rainbow KeepBorders Deint DoubleRate Codec Crf Preset KeepTemp Overwrite
-              DenoiseValue ChromaPercent SpotsValue LiveView LiveAudio RepairLight PreviewCount PreviewClip KeepPreviews ColorTags Container
+              DenoiseValue ChromaPercent SpotsValue LiveView LiveAudio RepairLight PreviewCount PreviewClip CutBottom KeepPreviews ColorTags Container
               RescueRetries StallMinutes AiProvider AiTile)
 
 # Values reported by the probe step for the current title
@@ -298,7 +299,7 @@ SetDefaultSettings() {
 }
 
 SetDefaultAdvanced() {
-    DenoiseValue=0; ChromaPercent=70; SpotsValue=400; LiveView="on"; LiveAudio="off"; PreviewCount=1; PreviewClip="off"; KeepPreviews=false
+    DenoiseValue=0; ChromaPercent=70; SpotsValue=400; LiveView="on"; LiveAudio="off"; PreviewCount=1; PreviewClip="off"; CutBottom="auto"; KeepPreviews=false
     ColorTags="auto"; Container="mkv"; RescueRetries=3; StallMinutes=3; AiProvider="auto"; AiTile=256
 }
 
@@ -846,6 +847,7 @@ AdvancedItems=(
     "Live window while encoding|LiveView|pick:on,off|A window opens when a title starts and shows EVERY finished picture: the original (Q) and the restored one (E) of the same moment. It needs a desktop session and costs a little speed. Esc or X closes it."
     "Live sound (just for fun)|LiveAudio|pick:off,on|Plays the sound of the original together with the live pictures: every picture plays the slice of sound that belongs to it. At a few pictures per second this sounds like a broken record, but it is exactly in step with the pictures. Needs the live window and a sound card."
     "Pictures per title in the preview|PreviewCount|num:1:8|How many different moments of a title the preview and the comparison lab show (before and after each). The moments are spread evenly over the title, each one a sharp, well lit picture."
+    "VHS: lines to cut at the bottom|CutBottom|pick:auto,0,6,8,10,12,16|Tapes show a band of disturbed lines at the very bottom of the picture (the head switching noise of the video recorder). It cannot be repaired, but it can be cut off. auto looks at 14 pictures of the title and cuts the band when it finds one, and nothing otherwise. 0 never cuts anything extra, a number cuts exactly that many lines. The picture gets a little smaller, the aspect ratio stays right."
     "Preview as video clips (length in seconds)|PreviewClip|pick:off,30,15,10,5|off shows single pictures. A number renders clips of that length instead (one per moment, see the number of pictures above): the original on the left, the restored video on the right, with sound, opened in mpv, VLC or ffplay. Short clips are quick, a 30 second clip can take many minutes with the AI repair."
     "Keep the preview pictures|KeepPreviews|pick:false,true|false deletes the comparison pictures after you looked at them (they can be 100 MB or more). true saves them next to the results."
     "Keep temporary files after each disc|KeepTemp|pick:false,true|true keeps the extracted titles so running the same disc again skips the extraction. Needs a lot of space."
@@ -2182,7 +2184,10 @@ RunStep() {
     local Label=$1 Prog=$2 Total=$3 Rc Start=$SECONDS Tick=0 Cols Wide Line Extra
     shift 3
     printf '\n--- %s: %s\n' "$(date '+%F %T')" "$Label" >> "$RestoreLog"
-    "$@" >> "$RestoreLog" 2>&1 </dev/null &
+    # setsid: the program gets no controlling terminal, so it cannot write to the screen around the redirection
+    if HasCmd setsid; then setsid "$@" >> "$RestoreLog" 2>&1 </dev/null &
+    else "$@" >> "$RestoreLog" 2>&1 </dev/null &
+    fi
     BgPid=$!
     TtyQuiet
     while kill -0 "$BgPid" 2>/dev/null; do
@@ -2244,6 +2249,7 @@ ExtractTitle() {
 # "plain" switches every cleaning filter off (used for the "before" preview).
 WriteJob() {
     local Src=$1 Dst=$2 Plain=${3:-} Strength=0 Chroma=0 Spot=0 Matrix="470bg" Rain=$Rainbow Model="" Fix="" Light="" Item
+    local CL=$CropLeft CR=$CropRight CT=$CropTop CB=$CropBottom OW=$OutWidth OH=$OutHeight DR=$Dar CW CH
     ApplyScaler
     case $Denoise in normal) Strength=130 ;; strong) Strength=800 ;; esac
     (( Strength > 0 && DenoiseValue > 0 )) && Strength=$DenoiseValue
@@ -2252,6 +2258,15 @@ WriteJob() {
     (( SrcHeight != 576 )) && Matrix="170m"
     if [[ $Plain == plain ]]; then
         Strength=0; Chroma=0; Spot=0; Rain="off"
+        # the "before" picture is the whole frame of the disc, with the black borders and the disturbed lines at the
+        # bottom that the restore cuts off, so that you can see what is removed. Same scale as the cropped picture.
+        CW=$(( SrcWidth - CropLeft - CropRight )); CH=$(( SrcHeight - CropTop - CropBottom ))
+        if (( CW > 0 && CH > 0 )); then
+            OW=$(awk -v O="$OutWidth" -v S="$SrcWidth" -v C="$CW" 'BEGIN { printf "%d", int(O * S / C / 2 + 0.5) * 2 }')
+            OH=$(awk -v O="$OutHeight" -v S="$SrcHeight" -v C="$CH" 'BEGIN { printf "%d", int(O * S / C / 2 + 0.5) * 2 }')
+            DR=$(awk -v D="$Dar" -v SW="$SrcWidth" -v SH="$SrcHeight" -v CW="$CW" -v CH="$CH" 'BEGIN { printf "%.5f", D * (CH / CW) * (SW / SH) }')
+            CL=0; CR=0; CT=0; CB=0
+        fi
     else
         # never fall back to a simpler method without saying so
         for Item in "$AiModel" "$LightModel" "$RepairModel"; do
@@ -2261,12 +2276,12 @@ WriteJob() {
     fi
     cat > "$Dst" <<JOBEOF
 {"src": "$Src", "tff": $Tff, "field_mode": "$FieldMode", "double_rate": $DoubleRate,
- "crop": [$CropLeft, $CropRight, $CropTop, $CropBottom], "spots": $Spot, "denoise": $Strength,
- "denoise_chroma": $Chroma, "rainbow": "$Rain", "dar": $Dar,
+ "crop": [$CL, $CR, $CT, $CB], "spots": $Spot, "denoise": $Strength,
+ "denoise_chroma": $Chroma, "rainbow": "$Rain", "dar": $DR,
  "ai_model": "$Model", "repair_model": "$Fix", "ai_provider": "$AiProvider", "ai_tile": $AiTile,
  "light_model": "$Light", "repair_passes": $RepairPasses, "repair_mix": $RepairMix,
  "upscale": $Upscale, "matrix": "$Matrix",
- "out": [$OutWidth, $OutHeight]}
+ "out": [$OW, $OH]}
 JOBEOF
 }
 
@@ -2616,7 +2631,7 @@ RunFixDvd() {
 
 # ProbeTitle <mkv> <title> <meta file>  (uses CropFlag of PrepareTitles)
 ProbeTitle() {
-    "$PyBin" "$HelperFile" probe "$1" --json "$WorkDir/titles.json" --ix "$2" --deint "$Deint" \
+    "$PyBin" "$HelperFile" probe "$1" --json "$WorkDir/titles.json" --ix "$2" --deint "$Deint" --cut-bottom "$CutBottom" \
         --height "$Height" "${CropFlag[@]}" > "$3"
 }
 
@@ -3312,6 +3327,38 @@ def Idet(Video, Duration):
     return Tff, Bff, Prog
 
 
+def HeadSwitch(Video, W, H, Duration, Bottom):
+    # VHS head switching noise: a band of lines at the very bottom whose pixels are shifted sideways, so every one of them
+    # differs strongly from the line two above it (the same field). It sits at the same place in the whole tape. Looks
+    # at 14 pictures spread over the title and returns the number of lines to cut (0 = nothing found).
+    import numpy as np
+    Rows = 64
+    Top = H - Bottom - Rows
+    if Top < 0 or Duration < 10:
+        return 0
+    Frames = []
+    for K in range(14):
+        T = Duration * (0.06 + 0.88 * K / 13)
+        Raw = Run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{T:.2f}", "-i", Video, "-an", "-sn", "-frames:v", "1",
+                   "-vf", f"format=gray,crop={W}:{Rows}:0:{Top}", "-f", "rawvideo", "-"]).stdout
+        if len(Raw) == W * Rows:
+            Frames.append(np.frombuffer(Raw, np.uint8).reshape(Rows, W).astype(np.float32))
+    if len(Frames) < 6:
+        return 0
+    Hits = np.zeros(Rows)
+    for G in Frames:
+        M = np.concatenate([[0.0, 0.0], np.abs(G[2:] - G[:-2]).mean(axis=1)])      # row y against row y-2
+        Ref = float(np.median(M[8:40]))
+        Hits += M > max(2.0 * Ref, Ref + 8)
+    Bad = Hits / len(Frames) >= 0.5
+    # The band is not always right at the edge (clean lines can lie between it and the last, often half black line), so
+    # the topmost disturbed line among the last 16 counts. At least three disturbed lines are needed to call it a band.
+    Zone = [Y for Y in range(Rows - 16, Rows) if Bad[Y]]
+    if len(Zone) < 3:
+        return 0
+    return Rows - Zone[0] + 2
+
+
 def AutoCrop(Video, Width, Height, Duration):
     L = T = R = B = None
     Ok = 0
@@ -3409,6 +3456,12 @@ def CmdProbe(Args):
     # Crop, display aspect ratio and target size
     Crop = (0, 0, 0, 0) if Args.no_crop else AutoCrop(Args.video, W, H, Duration)
     L, R, T, B = Crop
+    if str(Args.cut_bottom).lower() == "auto":
+        Extra = HeadSwitch(Args.video, W, H, Duration, B)
+    else:
+        Extra = max(0, int(Args.cut_bottom))
+    B += (Extra + 1) // 2 * 2                                  # extra lines at the bottom (VHS head switching noise), kept even
+    Out("HeadSwitchCut", (Extra + 1) // 2 * 2)
     Cw, Ch = W - L - R, H - T - B
     Dar = Snap(Cw * Sar / Ch)
     OutHeight = Args.height
@@ -3606,6 +3659,21 @@ def Warn(Text):
     print("WARNING: " + Text, file=sys.stderr, flush=True)
 
 
+def Guard(Plain, Fixed, Limit):
+    # A repair network should never change a pixel by a large part of the whole range. Where it does (a network that
+    # went wrong shows as coloured mosaic blocks) the picture from before the step is used instead; the spot is
+    # grown a little so that the edge of such a block is covered too. Only for steps that keep the picture size.
+    if Limit <= 0 or Plain.width != Fixed.width or Plain.height != Fixed.height:
+        return Fixed
+    A = [core.std.ShufflePlanes(Plain, P, vs.GRAY) for P in range(3)]
+    B = [core.std.ShufflePlanes(Fixed, P, vs.GRAY) for P in range(3)]
+    Diff = core.std.Expr(A + B, "x a - abs y b - abs max z c - abs max")
+    Mask = core.std.Expr(Diff, "x %f > 1 0 ?" % Limit)
+    for _ in range(3):
+        Mask = core.std.Maximum(Mask)
+    return core.std.MaskedMerge(Fixed, Plain, Mask, planes=[0, 1, 2], first_plane=True)
+
+
 def Need(Namespace, Hint):
     if not hasattr(core, Namespace):
         raise RuntimeError(f"VapourSynth plugin '{Namespace}' is missing: {Hint}")
@@ -3676,6 +3744,8 @@ def OnnxRun(Session, Array, Tile):
     # Runs the model. When the graphics card runs out of memory the tiles are made smaller and the frame is done again;
     # the smaller size is kept for all following frames of this model.
     import sys
+    import numpy as np
+    Array = np.clip(Array, 0.0, 1.0)         # never give a network values outside 0..1
     Cap = TileCap.get(id(Session))
     if Cap:
         Tile = Cap if Tile <= 0 else min(Tile, Cap)
@@ -3858,14 +3928,19 @@ Tile = Cfg.get("ai_tile", 256)
 Rgb = None
 if RepairModel or AiModel or LightModel:
     Rgb = core.resize.Bicubic(Clip, format=vs.RGBS, matrix_in_s=Cfg["matrix"], range_in_s="limited")
+    # Limited range video (VHS transfers especially) has values below black and above white. Converted to RGB they come
+    # out below 0 or above 1, which the networks never saw: even -0.04 turns the light repair into coloured mosaic blocks.
+    Rgb = core.std.Expr(Rgb, "x 0 max 1 min")
     if LightModel:                                  # first the light repair, the strong one works on its result
         Session = OnnxLoad(LightModel, Provider)
-        Rgb = OnnxApply(Rgb, Session, OnnxScale(Session), Tile)
+        Before = Rgb
+        Rgb = Guard(Before, OnnxApply(Rgb, Session, OnnxScale(Session), Tile), float(Cfg.get("repair_guard", 0.4)))
     if RepairModel:
         Session = OnnxLoad(RepairModel, Provider)
         Plain = Rgb
         for Pass in range(max(1, int(Cfg.get("repair_passes", 1)))):
             Rgb = OnnxApply(Rgb, Session, OnnxScale(Session), Tile)
+        Rgb = Guard(Plain, Rgb, float(Cfg.get("repair_guard", 0.4)))
         Mix = max(0, min(100, int(Cfg.get("repair_mix", 100))))
         if Mix < 100 and Rgb.width == Plain.width:      # the strength: Mix percent repaired picture, the rest the original
             Rgb = core.std.Merge(Plain, Rgb, weight=Mix / 100.0)
@@ -3905,7 +3980,7 @@ if __name__ == "__main__":
     P.add_argument("--out", required=True); P.set_defaults(func=CmdTitles)
     P = Sub.add_parser("chapters"); P.add_argument("json"); P.add_argument("ix", type=int); P.add_argument("out")
     P.set_defaults(func=CmdChapters)
-    P = Sub.add_parser("probe"); P.add_argument("video"); P.add_argument("--json", default="")
+    P = Sub.add_parser("probe"); P.add_argument("video"); P.add_argument("--json", default=""); P.add_argument("--cut-bottom", dest="cut_bottom", default="0")
     P.add_argument("--ix", type=int, default=0); P.add_argument("--deint", default="auto")
     P.add_argument("--no-crop", action="store_true"); P.add_argument("--height", type=int, default=1080)
     P.set_defaults(func=CmdProbe)
