@@ -2184,10 +2184,7 @@ RunStep() {
     local Label=$1 Prog=$2 Total=$3 Rc Start=$SECONDS Tick=0 Cols Wide Line Extra
     shift 3
     printf '\n--- %s: %s\n' "$(date '+%F %T')" "$Label" >> "$RestoreLog"
-    # setsid: the program gets no controlling terminal, so it cannot write to the screen around the redirection
-    if HasCmd setsid; then setsid "$@" >> "$RestoreLog" 2>&1 </dev/null &
-    else "$@" >> "$RestoreLog" 2>&1 </dev/null &
-    fi
+    "$@" >> "$RestoreLog" 2>&1 </dev/null &
     BgPid=$!
     TtyQuiet
     while kill -0 "$BgPid" 2>/dev/null; do
